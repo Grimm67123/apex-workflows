@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later WITH CUDA-Driver-Permission
+name: Apex Cross-Platform Clean-Room CI (Public Sanitized)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      apex_ref:
+        description: "Branch, tag, or commit SHA of Grimm67123/apex to test"
+        required: false
+        default: "main"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu Linux x86_64 (Release + Lavapipe Vulkan + SPIR-V)
+            os: ubuntu-latest
+            build_type: Release
+            extra_cmake: "-DAPEX_BUILD_TESTS=ON"
+            run_asan: false
+          - name: Ubuntu Linux x86_64 (ASan + UBSan)
+            os: ubuntu-latest
+            build_type: Debug
+            extra_cmake: "-DAPEX_BUILD_TESTS=ON -DAPEX_ENABLE_ASAN=ON"
+            run_asan: true
+          - name: Windows 11 x64 (MSVC Release)
+            os: windows-latest
+            build_type: Release
+            extra_cmake: "-DAPEX_BUILD_TESTS=ON"
+            run_asan: false
+          - name: macOS Apple Silicon M1 (Clang + Metal UMA)
+            os: macos-latest
+            build_type: Release
+            extra_cmake: "-DAPEX_BUILD_TESTS=ON"
+            run_asan: false
+
+    steps:
+      - name: Checkout private Grimm67123/apex (credentials non-persisted)
+        uses: actions/checkout@v4
+        with:
+          repository: Grimm67123/apex
+          ref: ${{ inputs.apex_ref || 'main' }}
+          token: ${{ secrets.PRIVATE_REPO_PAT }}
+          persist-credentials: false
+
+      - name: Install Linux Vulkan/SPIR-V/uring toolchain
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq >/dev/null
+          sudo apt-get install -y -qq ninja-build liburing-dev libvulkan1 mesa-vulkan-drivers vulkan-tools spirv-tools >/dev/null
+          echo "[DEPS] Linux toolchain installed"
+
+      - name: Setup MSVC x64 toolchain on Windows
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure & Build (sanitized public logs)
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          DIAG_FLAGS=""
+          if [ "${{ runner.os }}" != "Windows" ]; then
+            DIAG_FLAGS='-DCMAKE_C_FLAGS=-fno-diagnostics-show-caret -DCMAKE_CXX_FLAGS=-fno-diagnostics-show-caret'
+          fi
+          echo "[BUILD] Configuring (${{ matrix.build_type }})..."
+          if ! cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE="${{ matrix.build_type }}" \
+            ${{ matrix.extra_cmake }} \
+            $DIAG_FLAGS >/tmp/cmake_cfg.log 2>&1; then
+            echo "[BUILD] CMake configure FAILED (raw diagnostics suppressed in public CI)"
+            rm -f /tmp/cmake_cfg.log
+            exit 1
+          fi
+          rm -f /tmp/cmake_cfg.log
+          echo "[BUILD] Building (${{ matrix.build_type }})..."
+          if ! cmake --build build --config "${{ matrix.build_type }}" -j >/tmp/cmake_build.log 2>&1; then
+            echo "[BUILD] Compilation FAILED (compiler source snippets suppressed in public CI)"
+            rm -f /tmp/cmake_build.log
+            exit 1
+          fi
+          rm -f /tmp/cmake_build.log
+          echo "[BUILD] PASS"
+
+      - name: Run Clean-Room CTest Suite (pass/fail summary only)
+        shell: bash
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1:symbolize=0:print_stacktrace=0"
+          UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=0"
+          LSAN_OPTIONS: "suppressions=${{ github.workspace }}/tests/lsan_vk.supp"
+        run: |
+          set -euo pipefail
+          set +x
+          set +e
+          ctest --test-dir build > /tmp/ctest_raw.log 2>&1
+          RC=$?
+          set -e
+          grep -E "Start[[:space:]]+[0-9]+:|Test[[:space:]]+#[0-9]+:|tests passed|Total Test time|The following tests FAILED" /tmp/ctest_raw.log || true
+          rm -f /tmp/ctest_raw.log
+          if [ "$RC" -ne 0 ]; then
+            echo "[CTEST] FAILED (exit=$RC; detailed frames suppressed in public CI)"
+            exit "$RC"
+          fi
+          echo "[CTEST] PASS"
+
+      - name: Run CLI Parity, OS-Yield & Backend Probes (metrics & pass/fail only)
+        shell: bash
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1:symbolize=0:print_stacktrace=0"
+          UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=0"
+          LSAN_OPTIONS: "suppressions=${{ github.workspace }}/tests/lsan_vk.supp"
+        run: |
+          set -euo pipefail
+          set +x
+          SERVE="./build/apex-serve"
+          if [ "${{ runner.os }}" = "Windows" ]; then SERVE="./build/apex-serve.exe"; fi
+
+          run_probe() {
+            local label="$1"
+            shift
+            echo "=== [PROBE] $label ==="
+            if "$SERVE" "$@" >/tmp/probe.log 2>&1; then
+              grep -iE "PASS|FAIL|OK|parity|kld|max_abs|cosine|yield|igpu|window|bench|GB/s|GFLOP|tok/s|ms|MB|MiB|GiB|Vulkan|Metal|CPU" /tmp/probe.log | head -n 60 || true
+              echo "[PROBE:$label] PASS"
+              rm -f /tmp/probe.log
+            else
+              local rc=$?
+              echo "[PROBE:$label] FAIL (exit=$rc; raw output suppressed in public CI)"
+              rm -f /tmp/probe.log
+              exit "$rc"
+            fi
+          }
+
+          run_probe "debug-parity" --debug-parity --extreme-debug
+          run_probe "test-os-yield" --test-os-yield
+          run_probe "test-igpu-window" --test-igpu-window
+          run_probe "bench-host" --bench-host
+
+      - name: Clean-Room Copyright Audit (quiet, zero source output)
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          if grep -rqE "ggml_|llama_|llama\.cpp|gerganov|cuda_runtime\.h|vulkan/vulkan\.h" include src tests CMakeLists.txt build.bat build.sh; then
+            echo "[AUDIT] Clean-room copyright audit FAILED (matching lines suppressed in public CI)"
+            exit 1
+          fi
+          echo "[AUDIT] Clean-room copyright audit PASS"
+
+      - name: Cleanup private workspace files
+        if: always()
+        shell: bash
+        run: |
+          set +x
+          rm -rf build include src tests /tmp/cmake_*.log /tmp/ctest_raw.log /tmp/probe.log || true

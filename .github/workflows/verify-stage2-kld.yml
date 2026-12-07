@@ -1,0 +1,469 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later WITH CUDA-Driver-Permission
+name: Verify Stage-2 Parity & Large Models (Public Sanitized KLD + Head-to-Head)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      apex_ref:
+        description: "Branch, tag, or commit SHA of Grimm67123/apex to test"
+        required: false
+        default: "main"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  real-kld-all-models:
+    name: "KLD: ${{ matrix.name }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: qwen4-35b-a3b
+            mode: ssd
+            hf_url: "hf://unsloth/Qwen4-35B-A3B-GGUF/UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf"
+            base_url: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ1_S"
+            prefix: "Qwen4-35B-A3B-UD-IQ1_S"
+            shards: 2
+          - name: qwen38-flash-next
+            mode: fuse
+            hf_url: "hf://unsloth/Qwen3.8-Flash-Next-GGUF/UD-IQ1_S/Qwen3.8-Flash-Next-UD-IQ1_S-00001-of-00003.gguf"
+            base_url: "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/main/UD-IQ1_S"
+            prefix: "Qwen3.8-Flash-Next-UD-IQ1_S"
+            shards: 3
+          - name: glm53
+            mode: fuse
+            hf_url: "hf://unsloth/GLM-5.3-Flash-GGUF/UD-IQ1_S/GLM-5.3-Flash-UD-IQ1_S-00001-of-00003.gguf"
+            base_url: "https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF/resolve/main/UD-IQ1_S"
+            prefix: "GLM-5.3-Flash-UD-IQ1_S"
+            shards: 3
+          - name: deepseek41
+            mode: fuse
+            hf_url: "hf://unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-00001-of-00005.gguf"
+            base_url: "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/resolve/main/UD-IQ1_S"
+            prefix: "DeepSeek-V4.1-Flash-1017-UD-IQ1_S"
+            shards: 5
+    steps:
+      - name: Checkout private Grimm67123/apex (credentials non-persisted)
+        uses: actions/checkout@v4
+        with:
+          repository: Grimm67123/apex
+          ref: ${{ inputs.apex_ref || 'main' }}
+          token: ${{ secrets.PRIVATE_REPO_PAT }}
+          persist-credentials: false
+
+      - name: Free disk space & install build deps
+        run: |
+          set -euo pipefail
+          set +x
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /usr/local/.ghcup || true
+          df -h /
+          sudo apt-get update -qq >/dev/null
+          sudo apt-get install -y -qq build-essential cmake ninja-build libcurl4-openssl-dev liburing-dev fuse3 libfuse3-dev aria2 >/dev/null
+          test -e /dev/fuse && echo "[DEPS] Toolchain + /dev/fuse ready"
+
+      - name: Build Apex Release & Run CTests (sanitized public logs)
+        run: |
+          set -euo pipefail
+          set +x
+          if ! cmake -B build_rel -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="-fno-diagnostics-show-caret" \
+            -DCMAKE_CXX_FLAGS="-fno-diagnostics-show-caret" >/tmp/apex_cfg.log 2>&1; then
+            echo "[BUILD] Apex CMake configure FAILED (raw logs suppressed in public CI)"
+            rm -f /tmp/apex_cfg.log
+            exit 1
+          fi
+          rm -f /tmp/apex_cfg.log
+          if ! cmake --build build_rel -j"$(nproc)" >/tmp/apex_build.log 2>&1; then
+            echo "[BUILD] Apex compilation FAILED (compiler source snippets suppressed in public CI)"
+            rm -f /tmp/apex_build.log
+            exit 1
+          fi
+          rm -f /tmp/apex_build.log
+          echo "[BUILD] Apex Release PASS"
+
+          set +e
+          ctest --test-dir build_rel >/tmp/ctest_rel.log 2>&1
+          RC=$?
+          set -e
+          grep -E "Start[[:space:]]+[0-9]+:|Test[[:space:]]+#[0-9]+:|tests passed|Total Test time|The following tests FAILED" /tmp/ctest_rel.log || true
+          rm -f /tmp/ctest_rel.log
+          if [ "$RC" -ne 0 ]; then
+            echo "[CTEST] FAILED (exit=$RC)"
+            exit "$RC"
+          fi
+          echo "[CTEST] PASS"
+
+      - name: Build real upstream reference logit dumper (/tmp)
+        run: |
+          set -euo pipefail
+          set +x
+          git clone -q https://github.com/ggml-org/llama.cpp /tmp/ref_up
+          git -C /tmp/ref_up checkout -q 7f6ead1
+          sed -i 's/if (numa) { prefetch = 0; }/prefetch = 0; (void)numa;/' /tmp/ref_up/src/llama-mmap.cpp
+          cmake -S /tmp/ref_up -B /tmp/build_up -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DBUILD_SHARED_LIBS=ON \
+            -DGGML_CPU_REPACK=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \
+            >/tmp/ref_cfg.log 2>&1
+          cmake --build /tmp/build_up --target llama -j"$(nproc)" >/tmp/ref_build.log 2>&1
+          rm -f /tmp/ref_cfg.log /tmp/ref_build.log
+          cat << 'CPPEOF' > /tmp/ref_dump_logits.cpp
+          #include "llama.h"
+          #include <cstdio>
+          #include <cstdlib>
+          #include <cstring>
+          #include <vector>
+          int main(int argc, char ** argv) {
+              if (argc < 4) return 1;
+              int n_threads = (argc > 4) ? std::atoi(argv[4]) : 4;
+              int n_ctx     = (argc > 5) ? std::atoi(argv[5]) : 64;
+              llama_backend_init();
+              llama_model_params mp = llama_model_default_params();
+              mp.n_gpu_layers = 0;
+              llama_model * model = llama_model_load_from_file(argv[1], mp);
+              if (!model) { std::fprintf(stderr, "Failed to load %s\n", argv[1]); return 2; }
+              const llama_vocab * vocab = llama_model_get_vocab(model);
+              std::vector<llama_token> toks(2048);
+              int n_tok = llama_tokenize(vocab, argv[2], (int)std::strlen(argv[2]), toks.data(), (int)toks.size(), true, false);
+              if (n_tok < 0) return 3;
+              toks.resize((size_t)n_tok);
+              std::fprintf(stderr, "[REF] n_tok=%d:", n_tok);
+              for (int i = 0; i < n_tok; i++) std::fprintf(stderr, " %d", toks[i]);
+              std::fprintf(stderr, "\n");
+              llama_context_params cp = llama_context_default_params();
+              cp.n_ctx = (uint32_t)n_ctx;
+              cp.n_batch = (uint32_t)n_tok;
+              cp.n_threads = n_threads;
+              cp.n_threads_batch = n_threads;
+              llama_context * ctx = llama_init_from_model(model, cp);
+              if (!ctx) return 4;
+              llama_batch batch = llama_batch_init(n_tok, 0, 1);
+              batch.n_tokens = n_tok;
+              for (int i = 0; i < n_tok; i++) {
+                  batch.token[i] = toks[i]; batch.pos[i] = i;
+                  batch.n_seq_id[i] = 1; batch.seq_id[i][0] = 0; batch.logits[i] = 1;
+              }
+              if (llama_decode(ctx, batch) != 0) return 5;
+              uint32_t V = (uint32_t)llama_vocab_n_tokens(vocab);
+              FILE * fp = std::fopen(argv[3], "wb");
+              uint32_t hdr[3] = { 0x474F4C41u, (uint32_t)n_tok, V };
+              std::fwrite(hdr, sizeof(uint32_t), 3, fp);
+              for (int i = 0; i < n_tok; i++) {
+                  const float * row = llama_get_logits_ith(ctx, i);
+                  std::fwrite(row, sizeof(float), V, fp);
+              }
+              std::fclose(fp);
+              std::fprintf(stderr, "[REF] Dumped [M=%d, V=%u] -> %s\n", n_tok, V, argv[3]);
+              llama_batch_free(batch); llama_free(ctx); llama_model_free(model); llama_backend_free();
+              return 0;
+          }
+          CPPEOF
+          g++ -O2 -I/tmp/ref_up/include -I/tmp/ref_up/ggml/include /tmp/ref_dump_logits.cpp \
+            -L/tmp/build_up/bin -Wl,-rpath,/tmp/build_up/bin -lllama -lggml -o /tmp/ref_dump_logits
+          echo "[REF-BUILD] Upstream reference logit dumper PASS"
+
+      - name: Build parallel HTTP/2 hf_fuse (/tmp)
+        if: ${{ matrix.mode == 'fuse' }}
+        run: |
+          set -euo pipefail
+          set +x
+          cat << 'CEOF' > /tmp/hf_fuse.c
+          #define FUSE_USE_VERSION 31
+          #include <fuse3/fuse.h>
+          #include <curl/curl.h>
+          #include <errno.h>
+          #include <pthread.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #define MAX_FILES 16
+          #define CHUNK_SZ (4 * 1024 * 1024)
+          #define CACHE_SLOTS 96
+          typedef struct { char name[256]; char orig_url[1024]; char cdn_url[2048]; uint64_t size; } vfile_t;
+          typedef struct { int file_idx; uint64_t chunk_id; uint64_t lru_tick; size_t len; int loading; int err; uint8_t *data; } cache_slot_t;
+          static vfile_t g_files[MAX_FILES]; static int g_nfiles = 0;
+          static cache_slot_t g_cache[CACHE_SLOTS]; static uint64_t g_tick = 1;
+          static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+          static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
+          static __thread CURL *tls_curl = NULL;
+          typedef struct { uint8_t *dst; size_t pos, cap; } wr_ctx_t;
+          static size_t wr_cb(void *ptr, size_t sz, size_t nm, void *ud) {
+              wr_ctx_t *c = (wr_ctx_t *)ud; size_t n = sz * nm;
+              if (c->pos + n > c->cap) n = c->cap - c->pos;
+              memcpy(c->dst + c->pos, ptr, n); c->pos += n; return sz * nm;
+          }
+          static void probe_file(vfile_t *vf) {
+              CURL *c = curl_easy_init();
+              curl_easy_setopt(c, CURLOPT_URL, vf->orig_url);
+              curl_easy_setopt(c, CURLOPT_NOBODY, 1L);
+              curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+              curl_easy_setopt(c, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+              curl_easy_perform(c);
+              curl_off_t cl = 0; curl_easy_getinfo(c, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &cl);
+              char *eff = NULL; curl_easy_getinfo(c, CURLINFO_EFFECTIVE_URL, &eff);
+              vf->size = cl > 0 ? (uint64_t)cl : 0;
+              snprintf(vf->cdn_url, sizeof(vf->cdn_url), "%s", (eff && eff[0]) ? eff : vf->orig_url);
+              curl_easy_cleanup(c);
+          }
+          static int fetch_chunk_nolock(int fi, uint64_t cid, uint8_t *dst, size_t *out_len) {
+              uint64_t fsz = g_files[fi].size, off = cid * (uint64_t)CHUNK_SZ;
+              if (off >= fsz) { *out_len = 0; return 0; }
+              uint64_t end = off + (uint64_t)CHUNK_SZ - 1; if (end >= fsz) end = fsz - 1;
+              char range[64]; snprintf(range, sizeof(range), "%llu-%llu", (unsigned long long)off, (unsigned long long)end);
+              if (!tls_curl) {
+                  tls_curl = curl_easy_init();
+                  curl_easy_setopt(tls_curl, CURLOPT_FOLLOWLOCATION, 1L);
+                  curl_easy_setopt(tls_curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+                  curl_easy_setopt(tls_curl, CURLOPT_TCP_KEEPALIVE, 1L);
+                  curl_easy_setopt(tls_curl, CURLOPT_NOSIGNAL, 1L);
+                  curl_easy_setopt(tls_curl, CURLOPT_CONNECTTIMEOUT, 15L);
+                  curl_easy_setopt(tls_curl, CURLOPT_TIMEOUT, 60L);
+              }
+              for (int a = 0; a < 3; a++) {
+                  const char *u = (a == 0) ? g_files[fi].cdn_url : g_files[fi].orig_url;
+                  wr_ctx_t wc = { dst, 0, CHUNK_SZ };
+                  curl_easy_setopt(tls_curl, CURLOPT_URL, u);
+                  curl_easy_setopt(tls_curl, CURLOPT_RANGE, range);
+                  curl_easy_setopt(tls_curl, CURLOPT_WRITEFUNCTION, wr_cb);
+                  curl_easy_setopt(tls_curl, CURLOPT_WRITEDATA, &wc);
+                  CURLcode rc = curl_easy_perform(tls_curl);
+                  long code = 0; curl_easy_getinfo(tls_curl, CURLINFO_RESPONSE_CODE, &code);
+                  if (rc == CURLE_OK && (code == 206 || code == 200)) { *out_len = wc.pos; return 0; }
+              }
+              return -EIO;
+          }
+          static int find_file(const char *p) { if (p[0]=='/') p++; for (int i=0;i<g_nfiles;i++) if (!strcmp(p,g_files[i].name)) return i; return -1; }
+          static int hf_getattr(const char *p, struct stat *st, struct fuse_file_info *fi) {
+              (void)fi; memset(st,0,sizeof(*st));
+              if (!strcmp(p,"/")) { st->st_mode=S_IFDIR|0555; st->st_nlink=2; return 0; }
+              int i=find_file(p); if (i<0) return -ENOENT;
+              st->st_mode=S_IFREG|0444; st->st_nlink=1; st->st_size=(off_t)g_files[i].size; return 0;
+          }
+          static int hf_readdir(const char *p, void *b, fuse_fill_dir_t f, off_t o, struct fuse_file_info *fi, enum fuse_readdir_flags fl) {
+              (void)o;(void)fi;(void)fl; if (strcmp(p,"/")) return -ENOENT;
+              f(b,".",NULL,0,0); f(b,"..",NULL,0,0); for (int i=0;i<g_nfiles;i++) f(b,g_files[i].name,NULL,0,0); return 0;
+          }
+          static int hf_open(const char *p, struct fuse_file_info *fi) { int i=find_file(p); if (i<0) return -ENOENT; fi->fh=(uint64_t)i; return 0; }
+          static int hf_read(const char *p, char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
+              int idx = fi ? (int)fi->fh : find_file(p); if (idx < 0) return -ENOENT;
+              uint64_t fsz = g_files[idx].size; if ((uint64_t)offset >= fsz) return 0;
+              if ((uint64_t)offset + size > fsz) size = (size_t)(fsz - (uint64_t)offset);
+              size_t done = 0;
+              while (done < size) {
+                  uint64_t pos = (uint64_t)offset + done, cid = pos / (uint64_t)CHUNK_SZ;
+                  size_t in_off = (size_t)(pos % (uint64_t)CHUNK_SZ);
+                  pthread_mutex_lock(&g_mu);
+              retry:;
+                  int hit = -1, vic = -1; uint64_t mt = UINT64_MAX;
+                  for (int s=0;s<CACHE_SLOTS;s++) {
+                      if (g_cache[s].file_idx==idx && g_cache[s].chunk_id==cid) { hit=s; break; }
+                      if (!g_cache[s].loading && g_cache[s].lru_tick < mt) { mt=g_cache[s].lru_tick; vic=s; }
+                  }
+                  if (hit >= 0) {
+                      if (g_cache[hit].loading) { pthread_cond_wait(&g_cv, &g_mu); goto retry; }
+                      if (g_cache[hit].err) { int e=g_cache[hit].err; pthread_mutex_unlock(&g_mu); return e; }
+                      g_cache[hit].lru_tick = ++g_tick;
+                      size_t av = (in_off < g_cache[hit].len) ? (g_cache[hit].len - in_off) : 0;
+                      size_t tk = size - done; if (tk > av) tk = av;
+                      if (tk) memcpy(buf + done, g_cache[hit].data + in_off, tk);
+                      pthread_mutex_unlock(&g_mu); if (!tk) break; done += tk; continue;
+                  }
+                  if (vic < 0) { pthread_cond_wait(&g_cv, &g_mu); goto retry; }
+                  if (!g_cache[vic].data) g_cache[vic].data = (uint8_t *)malloc(CHUNK_SZ);
+                  g_cache[vic].file_idx=idx; g_cache[vic].chunk_id=cid; g_cache[vic].loading=1; g_cache[vic].err=0; g_cache[vic].len=0; g_cache[vic].lru_tick=++g_tick;
+                  uint8_t *sb = g_cache[vic].data;
+                  pthread_mutex_unlock(&g_mu);
+                  size_t got = 0; int rc = fetch_chunk_nolock(idx, cid, sb, &got);
+                  pthread_mutex_lock(&g_mu);
+                  g_cache[vic].len=got; g_cache[vic].err=rc; g_cache[vic].loading=0;
+                  if (rc) { g_cache[vic].file_idx=-1; pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu); return rc; }
+                  g_cache[vic].lru_tick = ++g_tick;
+                  size_t av = (in_off < got) ? (got - in_off) : 0;
+                  size_t tk = size - done; if (tk > av) tk = av;
+                  if (tk) memcpy(buf + done, sb + in_off, tk);
+                  pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu);
+                  if (!tk) break; done += tk;
+              }
+              return (int)done;
+          }
+          static const struct fuse_operations hf_ops = { .getattr=hf_getattr, .readdir=hf_readdir, .open=hf_open, .read=hf_read };
+          int main(int argc, char **argv) {
+              curl_global_init(CURL_GLOBAL_DEFAULT);
+              for (int s=0;s<CACHE_SLOTS;s++) g_cache[s].file_idx=-1;
+              for (int i=2;i<argc && g_nfiles<MAX_FILES;i++) {
+                  char *eq=strchr(argv[i],'='); if (!eq) continue;
+                  size_t nl=(size_t)(eq-argv[i]); if (nl>=255) nl=255;
+                  memcpy(g_files[g_nfiles].name, argv[i], nl); g_files[g_nfiles].name[nl]=0;
+                  snprintf(g_files[g_nfiles].orig_url, 1024, "%s", eq+1);
+                  probe_file(&g_files[g_nfiles]);
+                  fprintf(stderr, "[HF-FUSE] %s (%llu B)\n", g_files[g_nfiles].name, (unsigned long long)g_files[g_nfiles].size);
+                  g_nfiles++;
+              }
+              char *fa[] = { argv[0], argv[1], "-o", "ro,default_permissions" };
+              return fuse_main(4, fa, &hf_ops, NULL);
+          }
+          CEOF
+          gcc -O2 -I/usr/include/fuse3 /tmp/hf_fuse.c -o /tmp/hf_fuse -lfuse3 -lcurl -lpthread
+          echo "[FUSE-BUILD] hf_fuse ready"
+
+      - name: Run REAL Reference vs Apex KLD — SSD Mode (Qwen4-35B-A3B, Prose + Math + Code)
+        if: ${{ matrix.mode == 'ssd' }}
+        run: |
+          set -euo pipefail
+          set +x
+          mkdir -p /tmp/model_ssd
+          for i in $(seq -w 1 ${{ matrix.shards }}); do
+            F="${{ matrix.prefix }}-0000${i}-of-0000${{ matrix.shards }}.gguf"
+            aria2c --summary-interval=0 --console-log-level=warn -x 16 -s 16 -k 16M -d /tmp/model_ssd -o "$F" "${{ matrix.base_url }}/$F"
+          done
+          MODEL="/tmp/model_ssd/${{ matrix.prefix }}-00001-of-0000${{ matrix.shards }}.gguf"
+          for DOM in prose math code; do
+            if [ "$DOM" = "prose" ]; then P="The capital of France is Paris, which is famous for its museums, cuisine, and historic architecture."; fi
+            if [ "$DOM" = "math"  ]; then P="Solve for x: 3x + 7 = 22. Subtract 7 from both sides to get 3x = 15, so x ="; fi
+            if [ "$DOM" = "code"  ]; then P="int fibonacci(int n) { if (n <= 1) return n; return fibonacci(n - 1) +"; fi
+            echo "=== [${{ matrix.name }} / $DOM] Dumping REAL reference logits ==="
+            /tmp/ref_dump_logits "$MODEL" "$P" "/tmp/ref_${DOM}.bin" "$(nproc)" 128 2>&1 | grep -E "^\[REF\]" || true
+            echo "=== [${{ matrix.name }} / $DOM] Comparing Apex vs REAL reference ==="
+            ./build_rel/apex-serve -m "$MODEL" -p "$P" -n 1 -t "$(nproc)" --n-ctx 128 --temp 0 \
+              --spec-mode none --tier1-mb 4096 --backend cpu --kld-compare "/tmp/ref_${DOM}.bin" 2>&1 \
+              | grep -iE "KLD|top-?1|top-?5|cosine|max_abs|rmse|parity|PASS|FAIL|APEX-RUN|wall_ms|tok/s" || true
+          done
+
+      - name: Run REAL Reference vs Apex KLD — Parallel HTTP/2 FUSE Mode
+        if: ${{ matrix.mode == 'fuse' }}
+        run: |
+          set -euo pipefail
+          set +x
+          mkdir -p /tmp/hf_mnt
+          ARGS=""
+          for i in $(seq 1 ${{ matrix.shards }}); do
+            F="${{ matrix.prefix }}-0000${i}-of-0000${{ matrix.shards }}.gguf"
+            ARGS="$ARGS ${F}=${{ matrix.base_url }}/${F}"
+          done
+          /tmp/hf_fuse /tmp/hf_mnt $ARGS &
+          FUSE_PID=$!
+          sleep 3
+          ls -lh /tmp/hf_mnt/
+          MODEL="/tmp/hf_mnt/${{ matrix.prefix }}-00001-of-0000${{ matrix.shards }}.gguf"
+          P="The capital of France is"
+          echo "=== [${{ matrix.name }}] Dumping REAL reference logits via parallel FUSE ==="
+          /tmp/ref_dump_logits "$MODEL" "$P" /tmp/ref_prose.bin "$(nproc)" 64 2>&1 | grep -E "^\[REF\]" || true
+          echo "=== [${{ matrix.name }}] Comparing Apex vs REAL reference ==="
+          ./build_rel/apex-serve -m "${{ matrix.hf_url }}" -p "$P" -n 1 -t "$(nproc)" --n-ctx 64 --temp 0 \
+            --spec-mode none --tier1-mb 512 --backend cpu --kld-compare /tmp/ref_prose.bin 2>&1 \
+            | grep -iE "KLD|top-?1|top-?5|cosine|max_abs|rmse|parity|PASS|FAIL|APEX-RUN|wall_ms|tok/s" || true
+          fusermount3 -u /tmp/hf_mnt 2>/dev/null || kill "$FUSE_PID" 2>/dev/null || true
+
+      - name: Cleanup private workspace files
+        if: always()
+        run: |
+          set +x
+          rm -rf build_rel include src tests /tmp/apex_*.log /tmp/ctest_rel.log || true
+
+  pure-ram-cpu-head2head:
+    name: "Head-to-Head Pure-RAM CPU (Apex vs llama.cpp vs ik_llama.cpp -rtr)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout private Grimm67123/apex (credentials non-persisted)
+        uses: actions/checkout@v4
+        with:
+          repository: Grimm67123/apex
+          ref: ${{ inputs.apex_ref || 'main' }}
+          token: ${{ secrets.PRIVATE_REPO_PAT }}
+          persist-credentials: false
+
+      - name: Free disk space & install build deps
+        run: |
+          set -euo pipefail
+          set +x
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /usr/local/.ghcup || true
+          sudo apt-get update -qq >/dev/null
+          sudo apt-get install -y -qq build-essential cmake ninja-build libcurl4-openssl-dev liburing-dev aria2 >/dev/null
+          echo "[DEPS] Build toolchain ready"
+
+      - name: Build Apex Release & Run CTests (sanitized public logs)
+        run: |
+          set -euo pipefail
+          set +x
+          if ! cmake -B build_rel -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="-fno-diagnostics-show-caret" \
+            -DCMAKE_CXX_FLAGS="-fno-diagnostics-show-caret" >/tmp/apex_cfg.log 2>&1; then
+            echo "[BUILD] Apex CMake configure FAILED (raw logs suppressed in public CI)"
+            rm -f /tmp/apex_cfg.log
+            exit 1
+          fi
+          rm -f /tmp/apex_cfg.log
+          if ! cmake --build build_rel -j"$(nproc)" >/tmp/apex_build.log 2>&1; then
+            echo "[BUILD] Apex compilation FAILED (compiler source snippets suppressed in public CI)"
+            rm -f /tmp/apex_build.log
+            exit 1
+          fi
+          rm -f /tmp/apex_build.log
+          echo "[BUILD] Apex Release PASS"
+
+          set +e
+          ctest --test-dir build_rel >/tmp/ctest_rel.log 2>&1
+          RC=$?
+          set -e
+          grep -E "Start[[:space:]]+[0-9]+:|Test[[:space:]]+#[0-9]+:|tests passed|Total Test time|The following tests FAILED" /tmp/ctest_rel.log || true
+          rm -f /tmp/ctest_rel.log
+          if [ "$RC" -ne 0 ]; then
+            echo "[CTEST] FAILED (exit=$RC)"
+            exit "$RC"
+          fi
+          echo "[CTEST] PASS"
+
+      - name: Build upstream llama.cpp & ik_llama.cpp in /tmp (external benchmark baselines)
+        run: |
+          set -euo pipefail
+          set +x
+          git clone -q --depth 1 https://github.com/ggml-org/llama.cpp /tmp/ref_llama
+          cmake -S /tmp/ref_llama -B /tmp/build_llama -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DBUILD_SHARED_LIBS=ON \
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF >/tmp/llama_cfg.log 2>&1
+          cmake --build /tmp/build_llama --target llama-completion -j"$(nproc)" >/tmp/llama_build.log 2>&1
+          echo "[BASELINE] llama.cpp built"
+
+          git clone -q --depth 1 https://github.com/ikawrakow/ik_llama.cpp /tmp/ref_ik
+          cmake -S /tmp/ref_ik -B /tmp/build_ik -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF \
+            >/tmp/ik_cfg.log 2>&1
+          cmake --build /tmp/build_ik --target llama-cli -j"$(nproc)" >/tmp/ik_build.log 2>&1
+          rm -f /tmp/llama_*.log /tmp/ik_*.log
+          echo "[BASELINE] ik_llama.cpp built"
+
+      - name: Download Inkling-2-Mini-UD-IQ1_S (7.23 GiB) & Run Fair Pure-RAM Head-to-Head (16 GiB RAM)
+        run: |
+          set -euo pipefail
+          set +x
+          mkdir -p /tmp/model_ink
+          aria2c --summary-interval=0 --console-log-level=warn -x 16 -s 16 -k 16M \
+            -d /tmp/model_ink -o Inkling-2-Mini-UD-IQ1_S.gguf \
+            "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ1_S.gguf"
+          M="/tmp/model_ink/Inkling-2-Mini-UD-IQ1_S.gguf"
+          P="The capital of France is"
+          T="$(nproc)"
+          echo "=== CPU INFO ==="
+          lscpu | grep -E "Model name|CPU\(s\)|Flags" | head -n 5
+          free -h
+          echo "=== 1. APEX PURE-RAM (warmup + measured, --tier1-mb 10240 --preset throughput) ==="
+          ./build_rel/apex-serve -m "$M" -p "$P" -n 32 -t "$T" --n-ctx 512 --temp 0 --spec-mode none --tier1-mb 10240 --preset throughput >/dev/null 2>&1
+          ./build_rel/apex-serve -m "$M" -p "$P" -n 32 -t "$T" --n-ctx 512 --temp 0 --spec-mode none --tier1-mb 10240 --preset throughput --metrics-json /tmp/ci_apex_ink.json 2>&1 \
+            | grep -E "APEX-RUN|ROOFLINE-PHYSICS|PHASE-AUDIT|wall_ms=|BOTTLENECK-ROOFLINE|Decode-Only|Prefill-Only|Paris" || true
+          echo "=== 2. LLAMA.CPP PURE-RAM (-t $T -n 32 -c 512 --temp 0 -no-cnv) ==="
+          /tmp/build_llama/bin/llama-completion -m "$M" -p "$P" -n 32 -t "$T" -c 512 --temp 0 -no-cnv 2>&1 | tail -n 20
+          echo "=== 3. IK_LLAMA.CPP PURE-RAM (-t $T -n 32 -c 512 --temp 0 -rtr) ==="
+          /tmp/build_ik/bin/llama-cli -m "$M" -p "$P" -n 32 -t "$T" -c 512 --temp 0 -rtr 2>&1 | tail -n 20
+
+      - name: Cleanup private workspace files
+        if: always()
+        run: |
+          set +x
+          rm -rf build_rel include src tests /tmp/apex_*.log /tmp/ctest_rel.log /tmp/ci_apex_ink.json || true

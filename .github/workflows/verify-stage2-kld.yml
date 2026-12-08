@@ -118,6 +118,28 @@ jobs:
           #include <cstdlib>
           #include <cstring>
           #include <vector>
+          #include <cmath>
+          #include "ggml.h"
+          static bool ref_cb(struct ggml_tensor * t, bool ask, void *) {
+              if (ask) return true;
+              if (!t || t->type != GGML_TYPE_F32 || !t->data) return true;
+              const char * nm = t->name;
+              if (!nm || !nm[0]) return true;
+              bool want = (std::strncmp(nm, "l_out-", 6) == 0 || std::strncmp(nm, "ffn_out-", 8) == 0 ||
+                           std::strncmp(nm, "attn_out-", 9) == 0 || std::strcmp(nm, "result_norm") == 0);
+              if (!want) return true;
+              int64_t ne0 = t->ne[0], ne1 = t->ne[1];
+              if (ne0 <= 0 || ne1 <= 0) return true;
+              const float * d = (const float *)t->data;
+              double s0 = 0.0, sN = 0.0;
+              for (int64_t i = 0; i < ne0; i++) {
+                  s0 += (double)d[i] * d[i];
+                  sN += (double)d[(ne1 - 1) * ne0 + i] * d[(ne1 - 1) * ne0 + i];
+              }
+              std::fprintf(stderr, "[REF:L] %s ne=(%lld,%lld) rms0=%.5f rmsN=%.5f\n",
+                           nm, (long long)ne0, (long long)ne1, std::sqrt(s0 / ne0), std::sqrt(sN / ne0));
+              return true;
+          }
           int main(int argc, char ** argv) {
               if (argc < 4) return 1;
               int n_threads = (argc > 4) ? std::atoi(argv[4]) : 4;
@@ -140,6 +162,7 @@ jobs:
               cp.n_batch = (uint32_t)n_tok;
               cp.n_threads = n_threads;
               cp.n_threads_batch = n_threads;
+              if (std::getenv("REF_DIAG")) { cp.cb_eval = ref_cb; }
               llama_context * ctx = llama_init_from_model(model, cp);
               if (!ctx) return 4;
               llama_batch batch = llama_batch_init(n_tok, 0, 1);
@@ -353,11 +376,15 @@ jobs:
           MODEL="/tmp/hf_mnt/${{ matrix.prefix }}-00001-of-0000${{ matrix.shards }}.gguf"
           P="The capital of France is"
           echo "=== [${{ matrix.name }}] Dumping REAL reference logits via parallel FUSE ==="
-          /tmp/ref_dump_logits "$MODEL" "$P" /tmp/ref_prose.bin "$(nproc)" 64 2>&1 | grep -E "^\[REF\]" || true
+          EXTRA_ENV=""
+          if [ "${{ matrix.name }}" = "deepseek41" ]; then EXTRA_ENV="REF_DIAG=1"; fi
+          env $EXTRA_ENV /tmp/ref_dump_logits "$MODEL" "$P" /tmp/ref_prose.bin "$(nproc)" 64 2>&1 | grep -E "^\[REF(\]|:L\])" || true
           echo "=== [${{ matrix.name }}] Comparing Apex vs REAL reference ==="
-          ./build_rel/apex-serve -m "$MODEL" -p "$P" -n 1 -t "$(nproc)" --n-ctx 64 --temp 0 \
+          APEX_ENV=""
+          if [ "${{ matrix.name }}" = "deepseek41" ]; then APEX_ENV="APEX_DIAG_LAYER=1"; fi
+          env $APEX_ENV ./build_rel/apex-serve -m "$MODEL" -p "$P" -n 1 -t "$(nproc)" --n-ctx 64 --temp 0 \
             --spec-mode none --tier1-mb 512 --backend cpu --kld-compare /tmp/ref_prose.bin 2>&1 \
-            | grep -iE "KLD|top-?1|top-?5|cosine|max_abs|rmse|parity|PASS|FAIL|APEX-RUN|wall_ms|tok/s" || true
+            | grep -iE "KLD|top-?1|top-?5|cosine|max_abs|rmse|parity|PASS|FAIL|APEX-RUN|wall_ms|tok/s|DIAG:" || true
           fusermount3 -u /tmp/hf_mnt 2>/dev/null || kill "$FUSE_PID" 2>/dev/null || true
 
       - name: Cleanup private workspace files

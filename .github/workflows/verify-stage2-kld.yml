@@ -355,7 +355,7 @@ jobs:
           echo "=== [${{ matrix.name }}] Dumping REAL reference logits via parallel FUSE ==="
           /tmp/ref_dump_logits "$MODEL" "$P" /tmp/ref_prose.bin "$(nproc)" 64 2>&1 | grep -E "^\[REF\]" || true
           echo "=== [${{ matrix.name }}] Comparing Apex vs REAL reference ==="
-          ./build_rel/apex-serve -m "${{ matrix.hf_url }}" -p "$P" -n 1 -t "$(nproc)" --n-ctx 64 --temp 0 \
+          ./build_rel/apex-serve -m "$MODEL" -p "$P" -n 1 -t "$(nproc)" --n-ctx 64 --temp 0 \
             --spec-mode none --tier1-mb 512 --backend cpu --kld-compare /tmp/ref_prose.bin 2>&1 \
             | grep -iE "KLD|top-?1|top-?5|cosine|max_abs|rmse|parity|PASS|FAIL|APEX-RUN|wall_ms|tok/s" || true
           fusermount3 -u /tmp/hf_mnt 2>/dev/null || kill "$FUSE_PID" 2>/dev/null || true

@@ -73,8 +73,10 @@ jobs:
           set -euo pipefail
           set +x
           DIAG_FLAGS=""
-          if [ "${{ runner.os }}" != "Windows" ]; then
-            DIAG_FLAGS='-DCMAKE_C_FLAGS=-fno-caret-diagnostics -DCMAKE_CXX_FLAGS=-fno-caret-diagnostics'
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            DIAG_FLAGS='-DCMAKE_C_FLAGS=-fno-diagnostics-show-caret -DCMAKE_CXX_FLAGS=-fno-diagnostics-show-caret'
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            DIAG_FLAGS='-DCMAKE_C_FLAGS=-fno-caret-diagnostics -DCMAKE_CXX_FLAGS=-fno-caret-diagnostics -DCMAKE_OBJC_FLAGS=-fno-caret-diagnostics'
           fi
           echo "[BUILD] Configuring (${{ matrix.build_type }})..."
           if ! cmake -B build -G Ninja \

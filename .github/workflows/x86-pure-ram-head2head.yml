@@ -2,12 +2,16 @@
 name: x86_64 Pure-RAM Multi-Quant & Multi-Model Head-to-Head (Apex vs ik_llama.cpp)
 
 on:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/x86-pure-ram-head2head.yml'
   workflow_dispatch:
     inputs:
       apex_ref:
         description: "Branch, tag, or commit SHA of Grimm67123/apex to test"
         required: false
-        default: "main"
+        default: "816449912f68e98e0f06cad78caaa0c9a3fce265"
         type: string
 
 permissions:
@@ -63,7 +67,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Grimm67123/apex
-          ref: ${{ inputs.apex_ref || 'main' }}
+          ref: ${{ inputs.apex_ref || '816449912f68e98e0f06cad78caaa0c9a3fce265' }}
           token: ${{ secrets.PRIVATE_REPO_PAT }}
           persist-credentials: false
 

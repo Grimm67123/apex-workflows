@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later WITH CUDA-Driver-Permission
+name: x86_64 Pure-RAM Multi-Quant & Multi-Model Head-to-Head (Apex vs ik_llama.cpp)
+
+on:
+  workflow_dispatch:
+    inputs:
+      apex_ref:
+        description: "Branch, tag, or commit SHA of Grimm67123/apex to test"
+        required: false
+        default: "main"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  head2head-x86-ram:
+    name: "H2H: ${{ matrix.name }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: inkling2-iq1s
+            base_url: "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main"
+            prefix: "Inkling-2-Mini-UD-IQ1_S"
+            shards: 1
+            tier1_mb: 11264
+            ik_flags: "-rtr"
+          - name: inkling2-iq1m
+            base_url: "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main"
+            prefix: "Inkling-2-Mini-UD-IQ1_M"
+            shards: 1
+            tier1_mb: 11264
+            ik_flags: "-rtr"
+          - name: inkling2-iq2xxs
+            base_url: "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main"
+            prefix: "Inkling-2-Mini-UD-IQ2_XXS"
+            shards: 1
+            tier1_mb: 11264
+            ik_flags: "-rtr"
+          - name: inkling2-q2k
+            base_url: "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main"
+            prefix: "Inkling-2-Mini-UD-Q2_K_XL"
+            shards: 1
+            tier1_mb: 11264
+            ik_flags: "-rtr"
+          - name: inkling2-iq3xxs
+            base_url: "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main"
+            prefix: "Inkling-2-Mini-UD-IQ3_XXS"
+            shards: 1
+            tier1_mb: 12288
+            ik_flags: "-rtr"
+          - name: qwen4-35b-a3b-iq1s
+            base_url: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ1_S"
+            prefix: "Qwen4-35B-A3B-UD-IQ1_S"
+            shards: 2
+            tier1_mb: 10240
+            ik_flags: "-rtr"
+    steps:
+      - name: Checkout private Grimm67123/apex (credentials non-persisted)
+        uses: actions/checkout@v4
+        with:
+          repository: Grimm67123/apex
+          ref: ${{ inputs.apex_ref || 'main' }}
+          token: ${{ secrets.PRIVATE_REPO_PAT }}
+          persist-credentials: false
+
+      - name: Free disk space & install build deps
+        run: |
+          set -euo pipefail
+          set +x
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /usr/local/.ghcup || true
+          df -h /
+          sudo apt-get update -qq >/dev/null
+          sudo apt-get install -y -qq build-essential cmake ninja-build libcurl4-openssl-dev liburing-dev aria2 >/dev/null
+          echo "[DEPS] Build toolchain ready"
+
+      - name: Build Apex Release & Run CTests (sanitized public logs)
+        run: |
+          set -euo pipefail
+          set +x
+          if ! cmake -B build_rel -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="-fno-diagnostics-show-caret" \
+            -DCMAKE_CXX_FLAGS="-fno-diagnostics-show-caret" >/tmp/apex_cfg.log 2>&1; then
+            echo "[BUILD] Apex CMake configure FAILED"
+            rm -f /tmp/apex_cfg.log
+            exit 1
+          fi
+          rm -f /tmp/apex_cfg.log
+          if ! cmake --build build_rel -j"$(nproc)" >/tmp/apex_build.log 2>&1; then
+            echo "[BUILD] Apex compilation FAILED"
+            rm -f /tmp/apex_build.log
+            exit 1
+          fi
+          rm -f /tmp/apex_build.log
+          echo "[BUILD] Apex Release PASS"
+
+          set +e
+          ctest --test-dir build_rel >/tmp/ctest_rel.log 2>&1
+          RC=$?
+          set -e
+          grep -E "Start[[:space:]]+[0-9]+:|Test[[:space:]]+#[0-9]+:|tests passed|Total Test time|The following tests FAILED" /tmp/ctest_rel.log || true
+          rm -f /tmp/ctest_rel.log
+          if [ "$RC" -ne 0 ]; then
+            echo "[CTEST] FAILED (exit=$RC)"
+            exit "$RC"
+          fi
+          echo "[CTEST] PASS"
+
+      - name: Build ik_llama.cpp Release (-DGGML_NATIVE=ON)
+        run: |
+          set -euo pipefail
+          set +x
+          git clone -q --depth 1 https://github.com/ikawrakow/ik_llama.cpp /tmp/ref_ik
+          cmake -S /tmp/ref_ik -B /tmp/build_ik -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF \
+            >/tmp/ik_cfg.log 2>&1
+          cmake --build /tmp/build_ik --target llama-cli -j"$(nproc)" >/tmp/ik_build.log 2>&1
+          rm -f /tmp/ik_*.log
+          echo "[BASELINE] ik_llama.cpp built"
+
+      - name: Download model & Run Fair Head-to-Head (Apex vs ik_llama.cpp -rtr)
+        run: |
+          set -euo pipefail
+          set +x
+          mkdir -p /tmp/model_dl
+          if [ "${{ matrix.shards }}" = "1" ]; then
+            F="${{ matrix.prefix }}.gguf"
+            aria2c --summary-interval=0 --console-log-level=warn -x 16 -s 16 -k 16M -d /tmp/model_dl -o "$F" "${{ matrix.base_url }}/$F"
+            M="/tmp/model_dl/$F"
+          else
+            for i in $(seq -w 1 ${{ matrix.shards }}); do
+              F="${{ matrix.prefix }}-0000${i}-of-0000${{ matrix.shards }}.gguf"
+              aria2c --summary-interval=0 --console-log-level=warn -x 16 -s 16 -k 16M -d /tmp/model_dl -o "$F" "${{ matrix.base_url }}/$F"
+            done
+            M="/tmp/model_dl/${{ matrix.prefix }}-00001-of-0000${{ matrix.shards }}.gguf"
+          fi
+          ls -lh /tmp/model_dl/
+
+          P="The capital of France is"
+          T="$(nproc)"
+          echo "=== SYSTEM INFO (${{ matrix.name }}) ==="
+          lscpu | grep -E "Model name|CPU\(s\)|Flags" | head -n 5
+          free -h
+
+          echo "=== 1. APEX (warmup + measured, --tier1-mb ${{ matrix.tier1_mb }} --preset throughput) ==="
+          ./build_rel/apex-serve -m "$M" -p "$P" -n 32 -t "$T" --n-ctx 512 --temp 0 --spec-mode none --tier1-mb "${{ matrix.tier1_mb }}" --preset throughput >/dev/null 2>&1 || true
+          ./build_rel/apex-serve -m "$M" -p "$P" -n 32 -t "$T" --n-ctx 512 --temp 0 --spec-mode none --tier1-mb "${{ matrix.tier1_mb }}" --preset throughput 2>&1 \
+            | grep -E "APEX-RUN|ROOFLINE-PHYSICS|PHASE-AUDIT|wall_ms=|BOTTLENECK-ROOFLINE|Decode-Only|Prefill-Only|Paris" || true
+
+          echo "=== 2. IK_LLAMA.CPP (warmup + measured, -t $T -n 32 -c 512 --temp 0 ${{ matrix.ik_flags }}) ==="
+          set +e
+          /tmp/build_ik/bin/llama-cli -m "$M" -p "$P" -n 32 -t "$T" -c 512 --temp 0 ${{ matrix.ik_flags }} >/tmp/ik_warm.log 2>&1
+          RC_W=$?
+          if [ "$RC_W" -eq 0 ]; then
+            /tmp/build_ik/bin/llama-cli -m "$M" -p "$P" -n 32 -t "$T" -c 512 --temp 0 ${{ matrix.ik_flags }} 2>&1 | tail -n 25
+          else
+            echo "[IK] -rtr exited with $RC_W; retrying without -rtr (mmap fallback)"
+            /tmp/build_ik/bin/llama-cli -m "$M" -p "$P" -n 32 -t "$T" -c 512 --temp 0 2>&1 | tail -n 25
+          fi
+          set -e
+
+      - name: Cleanup private workspace files
+        if: always()
+        run: |
+          set +x
+          rm -rf build_rel include src tests /tmp/apex_*.log /tmp/ctest_rel.log /tmp/ik_warm.log || true

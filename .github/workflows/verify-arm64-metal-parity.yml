@@ -1,0 +1,201 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later WITH CUDA-Driver-Permission
+name: Verify Phase 6 Portable ARM64 & Metal UMA Parity (Addendum 3/4)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/verify-arm64-metal-parity.yml"
+  workflow_dispatch:
+    inputs:
+      apex_ref:
+        description: "Branch, tag, or commit SHA of Grimm67123/apex to test"
+        required: false
+        type: string
+        default: "lossless-parity-v1"
+      kld_threshold:
+        description: "Mean KLD pass threshold for Metal vs CPU self-parity"
+        required: false
+        type: string
+        default: "1e-5"
+
+permissions:
+  contents: read
+
+env:
+  APEX_USER_AGENT: "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+
+jobs:
+  macos-apple-silicon-metal:
+    name: macOS 15 Apple Silicon (NEON + Metal UMA Portability)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout private Grimm67123/apex (credentials non-persisted)
+        uses: actions/checkout@v4
+        with:
+          repository: Grimm67123/apex
+          ref: ${{ inputs.apex_ref || 'lossless-parity-v1' }}
+          token: ${{ secrets.PRIVATE_REPO_PAT }}
+          persist-credentials: false
+
+      - name: Apply verified lossless parity patch (if present)
+        run: |
+          if [ -f patches/lossless_parity_v1.patch.gz.b64 ]; then
+            python3 -c 'import base64, gzip; open("/tmp/lp.patch", "wb").write(gzip.decompress(base64.b64decode(open("patches/lossless_parity_v1.patch.gz.b64").read())))'
+            git apply --check /tmp/lp.patch
+            git apply /tmp/lp.patch
+            git diff --stat
+          fi
+
+      - name: Probe Apple Silicon hardware, UMA limits & disk budget
+        run: |
+          echo "=== ARCH & CPU ==="
+          uname -m
+          sysctl machdep.cpu.brand_string hw.ncpu hw.memsize
+          echo "=== METAL GPU ==="
+          system_profiler SPDisplaysDataType | head -n 30
+          echo "=== DISK ==="
+          df -h /
+
+      - name: Configure & Build APEX Release (NEON + Metal UMA)
+        run: |
+          cmake -B build_mac -G Ninja -DCMAKE_BUILD_TYPE=Release -DAPEX_BUILD_TESTS=ON
+          cmake --build build_mac -j"$(sysctl -n hw.ncpu)"
+
+      - name: Run Full CTest Suite (18/18)
+        run: |
+          ctest --test-dir build_mac --output-on-failure
+
+      - name: Run Metal UMA & Apple Silicon NEON 33-Quant Parity Probes
+        run: |
+          ./build_mac/apex-serve --backend metal --debug-parity --extreme-debug
+          ./build_mac/apex-serve --backend cpu --debug-parity --extreme-debug
+          ./build_mac/apex-serve --test-os-yield
+          ./build_mac/apex-serve --test-igpu-window
+          ./build_mac/apex-serve --bench-host
+
+      - name: Audit iOS + macOS (M1–M6) Metal Portability Symbols
+        run: |
+          python3 - << 'PY'
+          import pathlib, re
+          src = pathlib.Path("src/backends/apex_metal.m").read_text(encoding="utf-8")
+          # Report any macOS-only Metal APIs that need guards for iOS/iPadOS portability
+          checks = {
+              "MTLResourceStorageModeManaged": len(re.findall(r"MTLResourceStorageModeManaged", src)),
+              "MTLCopyAllDevices": len(re.findall(r"MTLCopyAllDevices", src)),
+              "recommendedMaxWorkingSetSize": len(re.findall(r"recommendedMaxWorkingSetSize", src)),
+              "hasUnifiedMemory": len(re.findall(r"hasUnifiedMemory", src)),
+              "simd_sum": len(re.findall(r"\bsimd_sum\b", src)),
+          }
+          print("Metal portability symbol audit:", checks)
+          PY
+
+      - name: Conditional 1A Real-Model Metal vs CPU Self-Parity (Addendum 3 — ZERO llama.cpp)
+        run: |
+          FREE_GB=$(df -g / | awk 'NR==2{print $4}')
+          echo "Free disk on /: ${FREE_GB} GiB"
+          if [ "$FREE_GB" -lt 36 ]; then
+            echo "::notice::Skipping 32.7 GiB 1A download on macOS runner (free ${FREE_GB} GiB < 36 GiB)."
+            exit 0
+          fi
+          MODEL_URL1="https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
+          MODEL_URL2="https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"
+          DEST="/tmp/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
+          DEST2="/tmp/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf"
+          trap 'rm -f "$DEST" "$DEST2" /tmp/1a_cpu.alog /tmp/1a_metal.alog' EXIT
+          curl -fSL -A "$APEX_USER_AGENT" -o "$DEST" "$MODEL_URL1"
+          curl -fSL -A "$APEX_USER_AGENT" -o "$DEST2" "$MODEL_URL2"
+          P="The capital of France is Paris, and the capital of Japan is"
+          ./build_mac/apex-serve -m "$DEST" -p "$P" -n 1 --n-ctx 128 --temp 0 --spec-mode none \
+            --tier1-ram-mb 2048 --backend cpu --dump-logits /tmp/1a_cpu.alog
+          ./build_mac/apex-serve -m "$DEST" -p "$P" -n 1 --n-ctx 128 --temp 0 --spec-mode none \
+            --tier1-ram-mb 2048 --backend metal --dump-logits /tmp/1a_metal.alog
+          python3 - << 'PY'
+          import os, struct, numpy as np
+          def load_alog(p):
+              b = open(p, "rb").read()
+              magic, n, v = struct.unpack_from("<4sII", b, 0)
+              assert magic == b"ALOG", magic
+              return np.frombuffer(b, dtype=np.float32, offset=12).reshape(n, v).astype(np.float64)
+          a, b = load_alog("/tmp/1a_metal.alog"), load_alog("/tmp/1a_cpu.alog")
+          klds, coss, top1 = [], [], 0
+          for i in range(a.shape[0]):
+              ra, rb = a[i], b[i]
+              top1 += int(np.argmax(ra) == np.argmax(rb))
+              coss.append(float(np.dot(ra, rb) / (np.linalg.norm(ra) * np.linalg.norm(rb) + 1e-30)))
+              pa = np.exp(ra - ra.max()); pa /= pa.sum()
+              pb = np.exp(rb - rb.max()); pb /= pb.sum()
+              klds.append(float(np.sum(pb * np.log((pb + 1e-30) / (pa + 1e-30)))))
+          mean_kld = float(np.mean(klds))
+          print(f"1A Metal vs CPU: n_tok={a.shape[0]} mean_kld={mean_kld:.3e} max_kld={max(klds):.3e} min_cos={min(coss):.8f} max_abs={np.max(np.abs(a-b)):.3e} top1={top1}/{a.shape[0]}")
+          thr = float(os.environ.get("KLD_THR", "1e-5"))
+          assert mean_kld <= thr and top1 == a.shape[0], f"Metal parity failed: mean_kld={mean_kld} top1={top1}/{a.shape[0]}"
+          PY
+
+      - name: Clean-Room Copyright Audit
+        run: |
+          ! grep -rnE "^\s*#\s*include\s*[<\"]\s*(cuda_runtime\.h|vulkan/vulkan\.h|ggml|llama)|gerganov|Copyright.*ggml" include src CMakeLists.txt
+
+  ubuntu-arm64-portable-matrix:
+    name: Ubuntu 24.04 ARM64 (${{ matrix.isa_label }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - isa_label: "Baseline armv8-a (universal Android/Linux ARM64)"
+            c_flags: "-march=armv8-a"
+          - isa_label: "Modern armv8.2-a+dotprod+fp16 (flagship Android/ARM64 PCs)"
+            c_flags: "-march=armv8.2-a+dotprod+fp16"
+    steps:
+      - name: Checkout private Grimm67123/apex (credentials non-persisted)
+        uses: actions/checkout@v4
+        with:
+          repository: Grimm67123/apex
+          ref: ${{ inputs.apex_ref || 'lossless-parity-v1' }}
+          token: ${{ secrets.PRIVATE_REPO_PAT }}
+          persist-credentials: false
+
+      - name: Apply verified lossless parity patch (if present)
+        run: |
+          if [ -f patches/lossless_parity_v1.patch.gz.b64 ]; then
+            python3 -c 'import base64, gzip; open("/tmp/lp.patch", "wb").write(gzip.decompress(base64.b64decode(open("patches/lossless_parity_v1.patch.gz.b64").read())))'
+            git apply --check /tmp/lp.patch
+            git apply /tmp/lp.patch
+            git diff --stat
+          fi
+
+      - name: Install ARM64 build & Vulkan toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build liburing-dev libcurl4-openssl-dev libvulkan1 mesa-vulkan-drivers vulkan-tools spirv-tools
+          lscpu | head -n 20
+          free -h
+          df -h /
+
+      - name: Configure & Build APEX Release (${{ matrix.isa_label }})
+        run: |
+          cmake -B build_arm -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAPEX_BUILD_TESTS=ON \
+            -DCMAKE_C_FLAGS="${{ matrix.c_flags }}"
+          cmake --build build_arm -j"$(nproc)"
+
+      - name: Run Full CTest Suite (18/18)
+        run: |
+          ctest --test-dir build_arm --output-on-failure
+
+      - name: Run ARM64 CPU & Lavapipe Vulkan 33-Quant Parity Probes
+        run: |
+          ./build_arm/apex-serve --backend cpu --debug-parity --extreme-debug
+          ./build_arm/apex-serve --backend vulkan --debug-parity --extreme-debug
+          ./build_arm/apex-serve --test-os-yield
+          ./build_arm/apex-serve --test-igpu-window
+          ./build_arm/apex-serve --bench-host
+
+      - name: Clean-Room Copyright Audit
+        run: |
+          ! grep -rnE "^\s*#\s*include\s*[<\"]\s*(cuda_runtime\.h|vulkan/vulkan\.h|ggml|llama)|gerganov|Copyright.*ggml" include src CMakeLists.txt

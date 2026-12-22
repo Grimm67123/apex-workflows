@@ -7,6 +7,7 @@ on:
       - main
     paths:
       - ".github/workflows/verify-arm64-metal-parity.yml"
+      - "triggers/arm64-metal.txt"
   workflow_dispatch:
     inputs:
       apex_ref:

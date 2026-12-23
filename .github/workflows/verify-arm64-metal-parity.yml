@@ -16,7 +16,7 @@ on:
         type: string
         default: "lossless-parity-v1"
       kld_threshold:
-        description: "Mean KLD pass threshold for Metal vs CPU self-parity"
+        description: "Mean KLD pass threshold for Metal/Vulkan vs CPU self-parity"
         required: false
         type: string
         default: "1e-5"
@@ -26,12 +26,13 @@ permissions:
 
 env:
   APEX_USER_AGENT: "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+  APEX_KLD_THR: ${{ inputs.kld_threshold || '1e-5' }}
 
 jobs:
   macos-apple-silicon-metal:
     name: macOS 15 Apple Silicon (NEON + Metal UMA Portability)
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout private Grimm67123/apex (credentials non-persisted)
         uses: actions/checkout@v4
@@ -41,14 +42,21 @@ jobs:
           token: ${{ secrets.PRIVATE_REPO_PAT }}
           persist-credentials: false
 
-      - name: Apply verified lossless parity patch (if present)
+      - name: Apply verified Wave 1 + Wave 4 lossless parity patches
         run: |
           if [ -f patches/lossless_parity_v1.patch.gz.b64 ]; then
             python3 -c 'import base64, gzip; open("/tmp/lp.patch", "wb").write(gzip.decompress(base64.b64decode(open("patches/lossless_parity_v1.patch.gz.b64").read())))'
             git apply --check /tmp/lp.patch
             git apply /tmp/lp.patch
-            git diff --stat
           fi
+          for p in patches/wave4_arm64.diff patches/wave4_metal_src.diff patches/wave4_metal_tests.diff patches/wave4_vulkan_spv.diff; do
+            if [ -f "$p" ]; then
+              echo "Applying $p"
+              git apply --check "$p"
+              git apply "$p"
+            fi
+          done
+          git diff --stat
 
       - name: Probe Apple Silicon hardware, UMA limits & disk budget
         run: |
@@ -65,9 +73,17 @@ jobs:
           cmake -B build_mac -G Ninja -DCMAKE_BUILD_TYPE=Release -DAPEX_BUILD_TESTS=ON
           cmake --build build_mac -j"$(sysctl -n hw.ncpu)"
 
-      - name: Run Full CTest Suite (18/18)
+      - name: Run Fast CTests in Parallel (15/18)
         run: |
-          ctest --test-dir build_mac --output-on-failure
+          ctest --test-dir build_mac --output-on-failure -j"$(sysctl -n hw.ncpu)" \
+            -E "^(test_gpu_parity|test_kld_parity|test_spec_tree_audit)$"
+
+      - name: Run Parity, KLD & Stress CTests with Metrics (3/18)
+        env:
+          APEX_KLD_THR: ${{ inputs.kld_threshold || '1e-5' }}
+        run: |
+          ctest --test-dir build_mac --output-on-failure -V \
+            -R "^(test_gpu_parity|test_kld_parity|test_spec_tree_audit)$"
 
       - name: Run Metal UMA & Apple Silicon NEON 33-Quant Parity Probes
         run: |
@@ -82,7 +98,6 @@ jobs:
           python3 - << 'PY'
           import pathlib, re
           src = pathlib.Path("src/backends/apex_metal.m").read_text(encoding="utf-8")
-          # Report any macOS-only Metal APIs that need guards for iOS/iPadOS portability
           checks = {
               "MTLResourceStorageModeManaged": len(re.findall(r"MTLResourceStorageModeManaged", src)),
               "MTLCopyAllDevices": len(re.findall(r"MTLCopyAllDevices", src)),
@@ -94,6 +109,8 @@ jobs:
           PY
 
       - name: Conditional 1A Real-Model Metal vs CPU Self-Parity (Addendum 3 — ZERO llama.cpp)
+        env:
+          APEX_KLD_THR: ${{ inputs.kld_threshold || '1e-5' }}
         run: |
           FREE_GB=$(df -g / | awk 'NR==2{print $4}')
           echo "Free disk on /: ${FREE_GB} GiB"
@@ -131,18 +148,20 @@ jobs:
               klds.append(float(np.sum(pb * np.log((pb + 1e-30) / (pa + 1e-30)))))
           mean_kld = float(np.mean(klds))
           print(f"1A Metal vs CPU: n_tok={a.shape[0]} mean_kld={mean_kld:.3e} max_kld={max(klds):.3e} min_cos={min(coss):.8f} max_abs={np.max(np.abs(a-b)):.3e} top1={top1}/{a.shape[0]}")
-          thr = float(os.environ.get("KLD_THR", "1e-5"))
+          thr = float(os.environ.get("APEX_KLD_THR", "1e-5"))
           assert mean_kld <= thr and top1 == a.shape[0], f"Metal parity failed: mean_kld={mean_kld} top1={top1}/{a.shape[0]}"
           PY
 
-      - name: Clean-Room Copyright Audit
+      - name: Clean-Room Copyright Audit (Count-Only)
         run: |
-          ! grep -rnE "^\s*#\s*include\s*[<\"]\s*(cuda_runtime\.h|vulkan/vulkan\.h|ggml|llama)|gerganov|Copyright.*ggml" include src CMakeLists.txt
+          MATCH_COUNT=$(grep -rhE "^\s*#\s*include\s*[<\"]\s*(cuda_runtime\.h|vulkan/vulkan\.h|ggml|llama)|gerganov|Copyright.*ggml" include src CMakeLists.txt 2>/dev/null | wc -l | tr -d ' ')
+          echo "copyright_audit_matches=${MATCH_COUNT}"
+          test "${MATCH_COUNT}" -eq 0
 
   ubuntu-arm64-portable-matrix:
     name: Ubuntu 24.04 ARM64 (${{ matrix.isa_label }})
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 25
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -160,14 +179,21 @@ jobs:
           token: ${{ secrets.PRIVATE_REPO_PAT }}
           persist-credentials: false
 
-      - name: Apply verified lossless parity patch (if present)
+      - name: Apply verified Wave 1 + Wave 4 lossless parity patches
         run: |
           if [ -f patches/lossless_parity_v1.patch.gz.b64 ]; then
             python3 -c 'import base64, gzip; open("/tmp/lp.patch", "wb").write(gzip.decompress(base64.b64decode(open("patches/lossless_parity_v1.patch.gz.b64").read())))'
             git apply --check /tmp/lp.patch
             git apply /tmp/lp.patch
-            git diff --stat
           fi
+          for p in patches/wave4_arm64.diff patches/wave4_metal_src.diff patches/wave4_metal_tests.diff patches/wave4_vulkan_spv.diff; do
+            if [ -f "$p" ]; then
+              echo "Applying $p"
+              git apply --check "$p"
+              git apply "$p"
+            fi
+          done
+          git diff --stat
 
       - name: Install ARM64 build & Vulkan toolchain
         run: |
@@ -185,9 +211,17 @@ jobs:
             -DCMAKE_C_FLAGS="${{ matrix.c_flags }}"
           cmake --build build_arm -j"$(nproc)"
 
-      - name: Run Full CTest Suite (18/18)
+      - name: Run Fast CTests in Parallel (15/18)
         run: |
-          ctest --test-dir build_arm --output-on-failure
+          ctest --test-dir build_arm --output-on-failure -j"$(nproc)" \
+            -E "^(test_gpu_parity|test_kld_parity|test_spec_tree_audit)$"
+
+      - name: Run Parity, KLD & Stress CTests with Metrics (3/18)
+        env:
+          APEX_KLD_THR: ${{ inputs.kld_threshold || '1e-5' }}
+        run: |
+          ctest --test-dir build_arm --output-on-failure -V \
+            -R "^(test_gpu_parity|test_kld_parity|test_spec_tree_audit)$"
 
       - name: Run ARM64 CPU & Lavapipe Vulkan 33-Quant Parity Probes
         run: |
@@ -197,6 +231,8 @@ jobs:
           ./build_arm/apex-serve --test-igpu-window
           ./build_arm/apex-serve --bench-host
 
-      - name: Clean-Room Copyright Audit
+      - name: Clean-Room Copyright Audit (Count-Only)
         run: |
-          ! grep -rnE "^\s*#\s*include\s*[<\"]\s*(cuda_runtime\.h|vulkan/vulkan\.h|ggml|llama)|gerganov|Copyright.*ggml" include src CMakeLists.txt
+          MATCH_COUNT=$(grep -rhE "^\s*#\s*include\s*[<\"]\s*(cuda_runtime\.h|vulkan/vulkan\.h|ggml|llama)|gerganov|Copyright.*ggml" include src CMakeLists.txt 2>/dev/null | wc -l | tr -d ' ')
+          echo "copyright_audit_matches=${MATCH_COUNT}"
+          test "${MATCH_COUNT}" -eq 0

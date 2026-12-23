@@ -42,20 +42,26 @@ jobs:
           token: ${{ secrets.PRIVATE_REPO_PAT }}
           persist-credentials: false
 
-      - name: Apply verified Wave 1 + Wave 4 lossless parity patches
+      - name: Apply verified 32-file lossless parity bundle
         run: |
-          if [ -f patches/lossless_parity_v1.patch.gz.b64 ]; then
-            python3 -c 'import base64, gzip; open("/tmp/lp.patch", "wb").write(gzip.decompress(base64.b64decode(open("patches/lossless_parity_v1.patch.gz.b64").read())))'
+          if [ -f patches/lossless_parity_v1.patch.gz.b64.part00 ]; then
+            python3 -c 'import base64, glob, gzip, hashlib; parts = sorted(glob.glob("patches/lossless_parity_v1.patch.gz.b64.part*")); b64 = "".join(open(p).read() for p in parts); print("parts=", len(parts), "bytes=", len(b64), "sha256=", hashlib.sha256(b64.encode()).hexdigest()); open("/tmp/lp.patch", "wb").write(gzip.decompress(base64.b64decode(b64)))'
             git apply --check /tmp/lp.patch
             git apply /tmp/lp.patch
-          fi
-          for p in patches/wave4_arm64.diff patches/wave4_metal_src.diff patches/wave4_metal_tests.diff patches/wave4_vulkan_spv.diff; do
-            if [ -f "$p" ]; then
-              echo "Applying $p"
-              git apply --check "$p"
-              git apply "$p"
+          else
+            if [ -f patches/lossless_parity_v1.patch.gz.b64 ]; then
+              python3 -c 'import base64, gzip; open("/tmp/lp.patch", "wb").write(gzip.decompress(base64.b64decode(open("patches/lossless_parity_v1.patch.gz.b64").read())))'
+              git apply --check /tmp/lp.patch
+              git apply /tmp/lp.patch
             fi
-          done
+            for p in patches/wave4_arm64.diff patches/wave4_metal_src.diff patches/wave4_metal_tests.diff patches/wave4_vulkan_spv.diff; do
+              if [ -f "$p" ]; then
+                echo "Applying $p"
+                git apply --check "$p"
+                git apply "$p"
+              fi
+            done
+          fi
           git diff --stat
 
       - name: Probe Apple Silicon hardware, UMA limits & disk budget
@@ -81,6 +87,7 @@ jobs:
       - name: Run Parity, KLD & Stress CTests with Metrics (3/18)
         env:
           APEX_KLD_THR: ${{ inputs.kld_threshold || '1e-5' }}
+          APEX_REQUIRE_METAL: "1"
         run: |
           ctest --test-dir build_mac --output-on-failure -V \
             -R "^(test_gpu_parity|test_kld_parity|test_spec_tree_audit)$"
@@ -179,20 +186,26 @@ jobs:
           token: ${{ secrets.PRIVATE_REPO_PAT }}
           persist-credentials: false
 
-      - name: Apply verified Wave 1 + Wave 4 lossless parity patches
+      - name: Apply verified 32-file lossless parity bundle
         run: |
-          if [ -f patches/lossless_parity_v1.patch.gz.b64 ]; then
-            python3 -c 'import base64, gzip; open("/tmp/lp.patch", "wb").write(gzip.decompress(base64.b64decode(open("patches/lossless_parity_v1.patch.gz.b64").read())))'
+          if [ -f patches/lossless_parity_v1.patch.gz.b64.part00 ]; then
+            python3 -c 'import base64, glob, gzip, hashlib; parts = sorted(glob.glob("patches/lossless_parity_v1.patch.gz.b64.part*")); b64 = "".join(open(p).read() for p in parts); print("parts=", len(parts), "bytes=", len(b64), "sha256=", hashlib.sha256(b64.encode()).hexdigest()); open("/tmp/lp.patch", "wb").write(gzip.decompress(base64.b64decode(b64)))'
             git apply --check /tmp/lp.patch
             git apply /tmp/lp.patch
-          fi
-          for p in patches/wave4_arm64.diff patches/wave4_metal_src.diff patches/wave4_metal_tests.diff patches/wave4_vulkan_spv.diff; do
-            if [ -f "$p" ]; then
-              echo "Applying $p"
-              git apply --check "$p"
-              git apply "$p"
+          else
+            if [ -f patches/lossless_parity_v1.patch.gz.b64 ]; then
+              python3 -c 'import base64, gzip; open("/tmp/lp.patch", "wb").write(gzip.decompress(base64.b64decode(open("patches/lossless_parity_v1.patch.gz.b64").read())))'
+              git apply --check /tmp/lp.patch
+              git apply /tmp/lp.patch
             fi
-          done
+            for p in patches/wave4_arm64.diff patches/wave4_metal_src.diff patches/wave4_metal_tests.diff patches/wave4_vulkan_spv.diff; do
+              if [ -f "$p" ]; then
+                echo "Applying $p"
+                git apply --check "$p"
+                git apply "$p"
+              fi
+            done
+          fi
           git diff --stat
 
       - name: Install ARM64 build & Vulkan toolchain

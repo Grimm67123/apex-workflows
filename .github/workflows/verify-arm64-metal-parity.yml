@@ -14,7 +14,7 @@ on:
         description: "Branch, tag, or commit SHA of Grimm67123/apex to test"
         required: false
         type: string
-        default: "lossless-parity-v1"
+        default: "main"
       kld_threshold:
         description: "Mean KLD pass threshold for Metal/Vulkan vs CPU self-parity"
         required: false
@@ -38,7 +38,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Grimm67123/apex
-          ref: ${{ inputs.apex_ref || 'lossless-parity-v1' }}
+          ref: ${{ inputs.apex_ref || 'main' }}
           token: ${{ secrets.PRIVATE_REPO_PAT }}
           persist-credentials: false
 
@@ -104,8 +104,12 @@ jobs:
         run: |
           python3 - << 'PY'
           import pathlib, re
-          src = pathlib.Path("src/backends/apex_metal.m").read_text(encoding="utf-8")
+          metal_dir = pathlib.Path("src/backends/metal")
+          files = sorted(list(metal_dir.glob("*.m")) + list(metal_dir.glob("*.c")) + list(metal_dir.glob("*.h")))
+          assert files, f"No Metal backend files found in {metal_dir}"
+          src = "\n".join(p.read_text(encoding="utf-8") for p in files)
           checks = {
+              "file_count": len(files),
               "MTLResourceStorageModeManaged": len(re.findall(r"MTLResourceStorageModeManaged", src)),
               "MTLCopyAllDevices": len(re.findall(r"MTLCopyAllDevices", src)),
               "recommendedMaxWorkingSetSize": len(re.findall(r"recommendedMaxWorkingSetSize", src)),
@@ -182,7 +186,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Grimm67123/apex
-          ref: ${{ inputs.apex_ref || 'lossless-parity-v1' }}
+          ref: ${{ inputs.apex_ref || 'main' }}
           token: ${{ secrets.PRIVATE_REPO_PAT }}
           persist-credentials: false
 

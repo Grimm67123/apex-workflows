@@ -31,7 +31,7 @@ env:
 jobs:
   macos-apple-silicon-metal:
     name: macOS 15 Apple Silicon (NEON + Metal UMA Portability)
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - name: Checkout private Grimm67123/apex (credentials non-persisted)

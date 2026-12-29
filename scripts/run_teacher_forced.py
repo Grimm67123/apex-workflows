@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """
-Teacher-Forced Network-Streamed 4-Pillar MoE Roofline Runner (GitHub Actions CI).
-- Uses the exact verbatim survival-horror prompt + 1,874-word story (scripts/story_prompt.txt, scripts/story_response.txt).
-- Downloads llama.cpp CPU release b13801 directly (avoids GitHub API 403 rate limits on shared CI runners).
-- Streams GGUF header directly via seek-based parser (handles arbitrary header sizes cleanly).
-- Runs ONE fast batched teacher-forced pass (-b 256 -ub 256 -n 1) under LD_PRELOAD to capture 100% real per-token,
-  per-layer routed expert IDs across the entire ~2,300-token story.
-- Runs REAL live MTP sweeps (16-32 tok each, default 24 tok) at 3 random story locations for K = 1, 2, 4, 8, 16, 32.
-- Evaluates ALL 4 Pillars (Perfected Theoretical Max + Real-World) strictly for the target UMA hardware:
-    Max RAM = 3.5 GiB | SSD = 600 MB/s | RAM BW = 15 GB/s | Compute = Infinity
+Teacher-Forced Network-Streamed 4-Pillar MoE Roofline Runner (GitHub Actions CI — V5).
+Fixes from Run #5:
+  1. csv.field_size_limit(sys.maxsize) -> fixes _csv.Error on Qwen4's 57+ MB batched trace CSV.
+  2. --no-mmap and -no-cnv -> prevents SIGBUS (rc=-7) on FUSE3 and disables interactive conversation mode.
+  3. -b 128 -ub 128 -> lighter batches so NemoChonk flushes routed expert IDs rapidly.
+  4. Broadens router tensor matching slightly (topk|moe_ids|selected_experts|ffn_moe_argsort|gate_ids)
+     and copies compressed trace CSV into out/ so we never lose a trace.
 """
-import argparse, csv, io, json, os, random, re, struct, sys, time
+import argparse, csv, gzip, io, json, os, random, re, shutil, struct, sys, time
 from collections import defaultdict
 import numpy as np
+
+csv.field_size_limit(sys.maxsize)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from moe_4pillar_bench import (
@@ -158,7 +158,8 @@ static void dump_graph_experts(ggml_cgraph_t graph) {
         int64_t ne = p_nelements(t);
         if (ne <= 0 || nb != (size_t)ne * 4) continue;
         int match = (strstr(nm, "topk") != NULL || strstr(nm, "moe_ids") != NULL ||
-                     strstr(nm, "selected_experts") != NULL || strstr(nm, "ffn_moe_argsort") != NULL);
+                     strstr(nm, "selected_experts") != NULL || strstr(nm, "ffn_moe_argsort") != NULL ||
+                     strstr(nm, "ffn_moe_ids") != NULL || strstr(nm, "gate_ids") != NULL);
         if (match && ne <= 524288) {
             int32_t *buf = (int32_t*)malloc(nb);
             if (buf) {
@@ -199,9 +200,12 @@ int ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, ggml_cgra
 def parse_trace_csv_teacher_forced(csv_path, n_active, valid_layers, n_prefill_tok):
     by_step = defaultdict(dict)
     prio_seen = defaultdict(dict)
-    with open(csv_path) as f:
+    with open(csv_path, "r", encoding="utf-8", errors="replace") as f:
         for row in csv.DictReader(f):
-            step = int(row["step"])
+            try:
+                step = int(row["step"])
+            except Exception:
+                continue
             nm = row["tensor"]
             m = re.search(r"-(\d+)$", nm) or re.search(r"blk\.(\d+)", nm) or re.search(r"(\d+)$", nm)
             if not m:
@@ -213,7 +217,7 @@ def parse_trace_csv_teacher_forced(csv_path, n_active, valid_layers, n_prefill_t
             if prio < prio_seen[step].get(layer, 0):
                 continue
             vals = [int(x) for x in row["ids"].split()]
-            if len(vals) % n_active != 0:
+            if len(vals) == 0 or len(vals) % n_active != 0:
                 continue
             prio_seen[step][layer] = prio
             by_step[step][layer] = vals
@@ -234,6 +238,8 @@ def parse_trace_csv_teacher_forced(csv_path, n_active, valid_layers, n_prefill_t
             all_steps.append(exps)
     if len(all_steps) > n_prefill_tok + 10:
         all_steps = all_steps[:-1]
+    if len(all_steps) < 2:
+        return [], []
     split = max(1, min(n_prefill_tok, len(all_steps) - 1))
     return all_steps[:split], all_steps[split:]
 
@@ -294,12 +300,12 @@ def main():
         main_gguf = os.path.join(args.mnt, "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf")
         draft_gguf = None
         n_active, kv_b_tok, ssm_b, mtp_extra_pinned, default_alpha = 8, 11 * (576 + 136), 64 * 1024 * 1024, 0, 0.76
-        run_flags = ["-ctk", "q4_0", "-ctv", "q4_0", "--lazy-mode", "on", "--no-warmup"]
+        run_flags = ["-ctk", "q4_0", "-ctv", "q4_0", "--lazy-mode", "on", "--no-warmup", "--no-mmap", "-no-cnv"]
     else:
         main_gguf = os.path.join(args.mnt, "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf")
         draft_gguf = os.path.join(args.mnt, "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf")
         n_active, kv_b_tok, ssm_b, mtp_extra_pinned, default_alpha = 10, 9 * (544 + 544), 28 * 1024 * 1024, int(84.64 * 1024 * 1024), 0.52
-        run_flags = ["-ctk", "q8_0", "-ctv", "q8_0", "--no-warmup"]
+        run_flags = ["-ctk", "q8_0", "-ctv", "q8_0", "--no-warmup", "--no-mmap", "-no-cnv"]
 
     log(f"Streaming GGUF header from FUSE mount: {main_gguf}")
     meta, tensors = parse_gguf_stream(main_gguf)
@@ -325,17 +331,25 @@ def main():
 
     cmd_tf = [
         f"{ldir}/llama-completion", "-m", main_gguf, "-f", "/tmp/full_story.txt",
-        "-n", "1", "-b", "256", "-ub", "256", "-c", "4096", "-ngl", "0", "-t", n_threads,
+        "-n", "1", "-b", "128", "-ub", "128", "-c", "4096", "-ngl", "0", "-t", n_threads,
         "--no-display-prompt",
     ] + run_flags
-    log(f"[{args.model}] Running TEACHER-FORCED batched pass over full verbatim story ({len(full_story)} chars)...")
-    r_tf = run_cmd(cmd_tf, env=env_tr, timeout=3600)
-    log(f"[{args.model}] Teacher-forced rc={r_tf['rc']} in {r_tf['elapsed_s']}s, trace_bytes={os.path.getsize(trace_csv) if os.path.exists(trace_csv) else 0}")
+    log(f"[{args.model}] Running TEACHER-FORCED batched pass (--no-mmap -no-cnv -b 128 -ub 128)...")
+    r_tf = run_cmd(cmd_tf, env=env_tr, timeout=4200)
+    tr_sz = os.path.getsize(trace_csv) if os.path.exists(trace_csv) else 0
+    log(f"[{args.model}] Teacher-forced rc={r_tf['rc']} in {r_tf['elapsed_s']}s, trace_bytes={tr_sz}")
     if r_tf["rc"] != 0:
-        log(f"[{args.model}] Teacher-forced stderr tail: {r_tf['stderr'][-1000:]}")
+        log(f"[{args.model}] Teacher-forced stderr tail: {r_tf['stderr'][-1200:]}")
+
+    # Always preserve compressed trace as an artifact immediately so we never lose it!
+    if tr_sz > 0:
+        gz_path = os.path.join(args.out_dir, f"{args.model}_trace.csv.gz")
+        with open(trace_csv, "rb") as fin, gzip.open(gz_path, "wb", compresslevel=6) as fout:
+            shutil.copyfileobj(fin, fout)
+        log(f"[{args.model}] Saved raw trace backup: {gz_path} ({os.path.getsize(gz_path)} bytes)")
 
     n_pre_est = n_pre_exact if n_pre_exact is not None else int(round(len(prompt_text) / 4.2))
-    pre_tr, dec_tr = parse_trace_csv_teacher_forced(trace_csv, n_active, set(p1["per_exp_by_layer"].keys()), n_pre_est)
+    pre_tr, dec_tr = parse_trace_csv_teacher_forced(trace_csv, n_active, set(p1["per_exp_by_layer"].keys()), n_pre_est) if tr_sz > 0 else ([], [])
     log(f"[{args.model}] Parsed teacher-forced trace: prefill={len(pre_tr)} tok, story_decode={len(dec_tr)} tok")
 
     # 2) Live MTP Sweeps (16-32 tok) at random locations in the story
@@ -357,7 +371,7 @@ def main():
         for idx_s, sp_path in enumerate(spot_files):
             cmd_mtp = [
                 f"{ldir}/llama-completion", "-m", main_gguf, "-f", sp_path,
-                "-n", str(args.mtp_tokens), "-b", "256", "-ub", "256", "-c", "4096",
+                "-n", str(args.mtp_tokens), "-b", "128", "-ub", "128", "-c", "4096",
                 "-ngl", "0", "-t", n_threads,
                 "--spec-type", "draft-mtp", "--spec-draft-n-max", str(k),
                 "--no-display-prompt", "--verbose",
@@ -369,6 +383,8 @@ def main():
             parsed["spot"] = idx_s
             parsed["rc"] = r_m["rc"]
             parsed["elapsed_s"] = r_m["elapsed_s"]
+            if r_m["rc"] != 0:
+                parsed["err_tail"] = r_m["stderr"][-300:]
             spot_runs.append(parsed)
             tot_el += r_m["elapsed_s"]
             if parsed.get("accepted") is not None and parsed.get("drafted") is not None:
@@ -388,11 +404,12 @@ def main():
 
     analysis = evaluate_4pillars_maxed(p1, pre_tr, dec_tr, n_active, mtp_live, default_alpha) if len(dec_tr) >= 50 else None
     result = {
-        "version": "v4_ci_teacher_forced_network_streamed",
+        "version": "v5_ci_teacher_forced_no_mmap",
         "llama_cpp_tag": tag,
         "model": args.model,
         "teacher_forced_rc": r_tf["rc"],
         "teacher_forced_elapsed_s": r_tf["elapsed_s"],
+        "trace_bytes": tr_sz,
         "prefill_trace_toks": len(pre_tr),
         "decode_trace_toks": len(dec_tr),
         "mtp_tokens_per_spot": args.mtp_tokens,
@@ -402,13 +419,13 @@ def main():
         "elapsed_s": round(time.time() - T0, 1),
     }
 
-    out_json = os.path.join(args.out_dir, f"4pillar_v4_{args.model}.json")
-    out_txt = os.path.join(args.out_dir, f"4pillar_v4_{args.model}.txt")
+    out_json = os.path.join(args.out_dir, f"4pillar_v5_{args.model}.json")
+    out_txt = os.path.join(args.out_dir, f"4pillar_v5_{args.model}.txt")
     with open(out_json, "w") as f:
         json.dump(result, f, indent=2)
 
-    lines = [f"=== {args.model} | Teacher-Forced Network-Streamed 4-Pillar Roofline (3.5 GiB UMA, 600 MB/s SSD, 15 GB/s RAM, Compute=Inf) ==="]
-    lines.append(f"llama.cpp={tag} | prefill_toks={len(pre_tr)} | story_decode_toks={len(dec_tr)} | tf_elapsed={r_tf['elapsed_s']}s")
+    lines = [f"=== {args.model} | Teacher-Forced Network-Streamed 4-Pillar Roofline V5 (3.5 GiB UMA, 600 MB/s SSD, 15 GB/s RAM, Compute=Inf) ==="]
+    lines.append(f"llama.cpp={tag} | tf_rc={r_tf['rc']} | trace_bytes={tr_sz} | prefill_toks={len(pre_tr)} | story_decode_toks={len(dec_tr)} | tf_elapsed={r_tf['elapsed_s']}s")
     lines.append(f"MTP spots ({args.mtp_tokens} tok each): {[(s['pct_story'], s['char_offset']) for s in spot_meta]}")
     lines.append("Live MTP K-sweep (aggregated across random story spots): " + ", ".join(
         f"{k}: {v['accepted']}/{v['drafted']} ({100*v['rate']:.1f}%)" if v["rate"] is not None else f"{k}: N/A"
@@ -416,7 +433,7 @@ def main():
     ))
     if analysis:
         lines.append(f"Union saturation (MB/pass, 0% cache): {analysis['union_curve']}")
-        lines.append("Pillar 2 (Single-Token Cache):")
+        lines.append("Pillar 2 (Single-Token Cache — MEASURED HIT RATES):")
         for pol, v in analysis["pillar2"].items():
             lines.append(f"  {pol:26s}: hit={100*v['hit_rate']:5.2f}%, SSD={v['miss_mb_per_tok']:6.2f} MB/tok")
         lines.append("Pillar 3C: Dynamic Cumulative Confidence-Gated Linear MTP (tau_cum + RouterFilter + Oracle Zero-Rej):")

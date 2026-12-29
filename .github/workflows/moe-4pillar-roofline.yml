@@ -41,7 +41,6 @@ jobs:
           }
           trap cleanup EXIT
 
-          # Run http_gguf_fuse in foreground (-f) inside this SAME step so Actions does not reap it
           if [ "${{ matrix.model }}" = "qwen4_35b_iq2s" ]; then
             /tmp/http_gguf_fuse /mnt/gguf \
               "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf=https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf" \
@@ -74,17 +73,17 @@ jobs:
       - name: Publish Step Summary
         if: always()
         run: |
-          if [ -f "out/4pillar_v4_${{ matrix.model }}.txt" ]; then
+          if [ -f "out/4pillar_v5_${{ matrix.model }}.txt" ]; then
             echo '```' >> "$GITHUB_STEP_SUMMARY"
-            cat "out/4pillar_v4_${{ matrix.model }}.txt" >> "$GITHUB_STEP_SUMMARY"
+            cat "out/4pillar_v5_${{ matrix.model }}.txt" >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Upload Roofline Artifacts
+      - name: Upload Roofline & Trace Artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: 4pillar-v4-${{ matrix.model }}
+          name: 4pillar-v5-${{ matrix.model }}
           path: out/
           if-no-files-found: warn
 
@@ -100,8 +99,8 @@ jobs:
 
       - name: Combined 4-Pillar Summary
         run: |
-          echo "## 4-Pillar MoE Roofline Summary — Teacher-Forced (3.5 GiB UMA, 600 MB/s SSD, 15 GB/s RAM, Compute=Inf)" >> "$GITHUB_STEP_SUMMARY"
-          for f in artifacts/*/4pillar_v4_*.txt; do
+          echo "## 4-Pillar MoE Roofline Summary V5 — Teacher-Forced (3.5 GiB UMA, 600 MB/s SSD, 15 GB/s RAM, Compute=Inf)" >> "$GITHUB_STEP_SUMMARY"
+          for f in artifacts/*/4pillar_v5_*.txt; do
             [ -f "$f" ] || continue
             echo '```' >> "$GITHUB_STEP_SUMMARY"
             cat "$f" >> "$GITHUB_STEP_SUMMARY"

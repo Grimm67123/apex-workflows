@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""
+Teacher-Forced Network-Streamed 4-Pillar MoE Roofline Runner (GitHub Actions CI).
+- Uses the exact verbatim survival-horror prompt + 1,874-word story (scripts/story_prompt.txt, scripts/story_response.txt).
+- Runs ONE fast batched teacher-forced pass (-b 256 -ub 256 -n 1) under LD_PRELOAD to capture 100% real per-token,
+  per-layer routed expert IDs across the entire ~2,300-token story.
+- Runs REAL live MTP sweeps (16-32 tok each, default 24 tok) at 3 random story locations for K = 1, 2, 4, 8, 16, 32.
+- Evaluates ALL 4 Pillars (Perfected Theoretical Max + Real-World) strictly for the target UMA hardware:
+    Max RAM = 3.5 GiB | SSD = 600 MB/s | RAM BW = 15 GB/s | Compute = Infinity
+"""
+import argparse, csv, json, os, random, re, sys, time
+from collections import defaultdict
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from moe_4pillar_bench import (
+    T0, log, run_cmd, setup_llama_cpu, parse_gguf_local,
+    compute_pillar1, evaluate_4pillars_maxed, parse_mtp_log
+)
+
+def patch_tracer_for_batch():
+    with open("/tmp/moe_trace.c") as f:
+        code = f.read()
+    code = code.replace("if (match && ne <= 65536) {", "if (match && ne <= 524288) {")
+    with open("/tmp/moe_trace.c", "w") as f:
+        f.write(code)
+    assert run_cmd(["gcc", "-O2", "-shared", "-fPIC", "/tmp/moe_trace.c", "-o", "/tmp/libmoe_trace.so", "-ldl"], timeout=30)["rc"] == 0
+
+def parse_trace_csv_teacher_forced(csv_path, n_active, valid_layers, n_prefill_tok):
+    by_step = defaultdict(dict)
+    prio_seen = defaultdict(dict)
+    with open(csv_path) as f:
+        for row in csv.DictReader(f):
+            step = int(row["step"])
+            nm = row["tensor"]
+            m = re.search(r"-(\d+)$", nm) or re.search(r"blk\.(\d+)", nm) or re.search(r"(\d+)$", nm)
+            if not m:
+                continue
+            layer = int(m.group(1))
+            if layer not in valid_layers:
+                continue
+            prio = 2 if any(k in nm for k in ("topk", "moe_ids", "selected_experts")) else 1
+            if prio < prio_seen[step].get(layer, 0):
+                continue
+            vals = [int(x) for x in row["ids"].split()]
+            if len(vals) % n_active != 0:
+                continue
+            prio_seen[step][layer] = prio
+            by_step[step][layer] = vals
+    all_steps = []
+    for step in sorted(by_step.keys()):
+        ld = by_step[step]
+        if len(ld) < len(valid_layers) // 2:
+            continue
+        ntok = min(len(v) for v in ld.values()) // n_active
+        if ntok <= 0:
+            continue
+        for t in range(ntok):
+            exps = []
+            for l in sorted(ld.keys()):
+                ids = ld[l]
+                for eid in ids[t * n_active : (t + 1) * n_active]:
+                    exps.append((l, eid))
+            all_steps.append(exps)
+    if len(all_steps) > n_prefill_tok + 10:
+        all_steps = all_steps[:-1]
+    split = max(1, min(n_prefill_tok, len(all_steps) - 1))
+    return all_steps[:split], all_steps[split:]
+
+def pick_random_story_cuts(resp_text, n_spots=3, seed=42):
+    rng = random.Random(seed)
+    n = len(resp_text)
+    bands = [(0.15, 0.33), (0.45, 0.65), (0.75, 0.90)]
+    if n_spots != 3:
+        step = 0.75 / max(1, n_spots)
+        bands = [(0.12 + i * step, 0.12 + (i + 0.8) * step) for i in range(n_spots)]
+    cuts = []
+    for lo, hi in bands:
+        raw = int(n * rng.uniform(lo, hi))
+        snap = resp_text.find(" ", raw)
+        if snap == -1 or snap - raw > 40:
+            snap = raw
+        cuts.append(snap)
+    return cuts
+
+def count_prompt_tokens(ldir, env_ll, main_gguf, prompt_path):
+    tok_bin = os.path.join(ldir, "llama-tokenize")
+    if os.path.exists(tok_bin):
+        r = run_cmd([tok_bin, "-m", main_gguf, "-f", prompt_path, "--ids"], env=env_ll, timeout=120)
+        if r["rc"] == 0:
+            m = re.search(r"\[([0-9,\s]+)\]", r["stdout"])
+            if m:
+                ids = [x.strip() for x in m.group(1).split(",") if x.strip()]
+                if len(ids) > 10:
+                    return len(ids)
+            lines = [ln for ln in r["stdout"].splitlines() if re.match(r"^\s*\d+\s*->", ln)]
+            if len(lines) > 10:
+                return len(lines)
+    return None
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True, choices=["qwen4_35b_iq2s", "nemochonk_95b_iq2xxs"])
+    ap.add_argument("--mnt", default="/mnt/gguf")
+    ap.add_argument("--prompt-file", default="scripts/story_prompt.txt")
+    ap.add_argument("--response-file", default="scripts/story_response.txt")
+    ap.add_argument("--mtp-tokens", type=int, default=24)
+    ap.add_argument("--mtp-spots", type=int, default=3)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--out-dir", default="out")
+    args = ap.parse_args()
+    os.makedirs(args.out_dir, exist_ok=True)
+
+    with open(args.prompt_file, "r", encoding="utf-8") as f:
+        prompt_text = f.read().strip()
+    with open(args.response_file, "r", encoding="utf-8") as f:
+        response_text = f.read().strip()
+    log(f"Loaded verbatim story: prompt={len(prompt_text)} chars, response={len(response_text)} chars ({len(response_text.split())} words)")
+
+    tag, ldir, env_ll = setup_llama_cpu()
+    patch_tracer_for_batch()
+    n_threads = str(os.cpu_count() or 4)
+
+    if args.model == "qwen4_35b_iq2s":
+        main_gguf = os.path.join(args.mnt, "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf")
+        draft_gguf = None
+        n_active, kv_b_tok, ssm_b, mtp_extra_pinned, default_alpha = 8, 11 * (576 + 136), 64 * 1024 * 1024, 0, 0.76
+        run_flags = ["-ctk", "q4_0", "-ctv", "q4_0", "--lazy-mode", "on", "--no-warmup"]
+    else:
+        main_gguf = os.path.join(args.mnt, "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf")
+        draft_gguf = os.path.join(args.mnt, "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf")
+        n_active, kv_b_tok, ssm_b, mtp_extra_pinned, default_alpha = 10, 9 * (544 + 544), 28 * 1024 * 1024, int(84.64 * 1024 * 1024), 0.52
+        run_flags = ["-ctk", "q8_0", "-ctv", "q8_0", "--no-warmup"]
+
+    log(f"Parsing GGUF header from FUSE mount: {main_gguf}")
+    meta, tensors = parse_gguf_local(main_gguf, header_mb=36)
+    p1 = compute_pillar1(args.model, tensors, kv_b_tok, ssm_b, ctx_len=2560, mtp_extra_pinned=mtp_extra_pinned)
+    if args.model == "nemochonk_95b_iq2xxs":
+        p1["mtp_exp_bytes_each"] = 3264 * 1024
+    log(f"[{args.model}] Pillar 1: pinned={p1['pinned_bytes']/(1024**2):.1f} MiB, cache={p1['cache_mib']:.1f} MiB ({p1['cache_pct_experts']}% experts), draft_step_ram={p1['draft_step_ram_mb']} MB")
+
+    # 1) Teacher-Forced Batched Expert Trace over exact verbatim prompt + 1,874-word story
+    full_story = prompt_text + "\n\n" + response_text
+    with open("/tmp/prompt_only.txt", "w", encoding="utf-8") as f:
+        f.write(prompt_text + "\n\n")
+    with open("/tmp/full_story.txt", "w", encoding="utf-8") as f:
+        f.write(full_story)
+
+    n_pre_exact = count_prompt_tokens(ldir, env_ll, main_gguf, "/tmp/prompt_only.txt")
+    log(f"[{args.model}] Exact prompt token count: {n_pre_exact}")
+
+    trace_csv = f"/tmp/{args.model}_trace.csv"
+    env_tr = env_ll.copy()
+    env_tr["LD_PRELOAD"] = "/tmp/libmoe_trace.so"
+    env_tr["MOE_TRACE_CSV"] = trace_csv
+
+    cmd_tf = [
+        f"{ldir}/llama-completion", "-m", main_gguf, "-f", "/tmp/full_story.txt",
+        "-n", "1", "-b", "256", "-ub", "256", "-c", "4096", "-ngl", "0", "-t", n_threads,
+        "--no-display-prompt",
+    ] + run_flags
+    log(f"[{args.model}] Running TEACHER-FORCED batched pass over full verbatim story ({len(full_story)} chars)...")
+    r_tf = run_cmd(cmd_tf, env=env_tr, timeout=3600)
+    log(f"[{args.model}] Teacher-forced rc={r_tf['rc']} in {r_tf['elapsed_s']}s, trace_bytes={os.path.getsize(trace_csv) if os.path.exists(trace_csv) else 0}")
+    if r_tf["rc"] != 0:
+        log(f"[{args.model}] Teacher-forced stderr tail: {r_tf['stderr'][-1000:]}")
+
+    n_pre_est = n_pre_exact if n_pre_exact is not None else int(round(len(prompt_text) / 4.2))
+    pre_tr, dec_tr = parse_trace_csv_teacher_forced(trace_csv, n_active, set(p1["per_exp_by_layer"].keys()), n_pre_est)
+    log(f"[{args.model}] Parsed teacher-forced trace: prefill={len(pre_tr)} tok, story_decode={len(dec_tr)} tok")
+
+    # 2) Live MTP Sweeps (16-32 tok) at random locations in the story
+    cuts = pick_random_story_cuts(response_text, n_spots=args.mtp_spots, seed=args.seed)
+    spot_files, spot_meta = [], []
+    for idx_s, cut in enumerate(cuts):
+        sp_path = f"/tmp/mtp_spot_{idx_s}.txt"
+        with open(sp_path, "w", encoding="utf-8") as f:
+            f.write(prompt_text + "\n\n" + response_text[:cut])
+        spot_files.append(sp_path)
+        tail_snip = response_text[max(0, cut - 60) : cut].replace("\n", " ")
+        spot_meta.append({"spot": idx_s, "char_offset": cut, "pct_story": round(100.0 * cut / len(response_text), 1), "tail": tail_snip})
+    log(f"[{args.model}] Selected {len(cuts)} random story MTP spots ({args.mtp_tokens} tok each): {spot_meta}")
+
+    mtp_live = {}
+    for k in (1, 2, 4, 8, 16, 32):
+        tot_acc, tot_drf, tot_el = 0, 0, 0.0
+        spot_runs = []
+        for idx_s, sp_path in enumerate(spot_files):
+            cmd_mtp = [
+                f"{ldir}/llama-completion", "-m", main_gguf, "-f", sp_path,
+                "-n", str(args.mtp_tokens), "-b", "256", "-ub", "256", "-c", "4096",
+                "-ngl", "0", "-t", n_threads,
+                "--spec-type", "draft-mtp", "--spec-draft-n-max", str(k),
+                "--no-display-prompt", "--verbose",
+            ] + run_flags
+            if draft_gguf:
+                cmd_mtp += ["--model-draft", draft_gguf, "-ngld", "0"]
+            r_m = run_cmd(cmd_mtp, env=env_ll, timeout=900)
+            parsed = parse_mtp_log(r_m["stderr"] + "\n" + r_m["stdout"])
+            parsed["spot"] = idx_s
+            parsed["rc"] = r_m["rc"]
+            parsed["elapsed_s"] = r_m["elapsed_s"]
+            spot_runs.append(parsed)
+            tot_el += r_m["elapsed_s"]
+            if parsed.get("accepted") is not None and parsed.get("drafted") is not None:
+                tot_acc += parsed["accepted"]
+                tot_drf += parsed["drafted"]
+        agg_rate = (tot_acc / tot_drf) if tot_drf > 0 else None
+        if agg_rate is None:
+            rates = [sr["rate"] for sr in spot_runs if sr.get("rate") is not None]
+            agg_rate = float(np.mean(rates)) if rates else None
+        mtp_live[f"K={k}"] = {
+            "accepted": tot_acc, "drafted": tot_drf,
+            "rate": round(agg_rate, 4) if agg_rate is not None else None,
+            "elapsed_s": round(tot_el, 1),
+            "spots": spot_runs,
+        }
+        log(f"[{args.model}] Live MTP K={k} ({len(cuts)} spots x {args.mtp_tokens} tok): acc={tot_acc}/{tot_drf}, rate={agg_rate}, el={tot_el:.1f}s")
+
+    analysis = evaluate_4pillars_maxed(p1, pre_tr, dec_tr, n_active, mtp_live, default_alpha) if len(dec_tr) >= 50 else None
+    result = {
+        "version": "v4_ci_teacher_forced_network_streamed",
+        "llama_cpp_tag": tag,
+        "model": args.model,
+        "teacher_forced_rc": r_tf["rc"],
+        "teacher_forced_elapsed_s": r_tf["elapsed_s"],
+        "prefill_trace_toks": len(pre_tr),
+        "decode_trace_toks": len(dec_tr),
+        "mtp_tokens_per_spot": args.mtp_tokens,
+        "mtp_spots": spot_meta,
+        "mtp_live": mtp_live,
+        "analysis": analysis,
+        "elapsed_s": round(time.time() - T0, 1),
+    }
+
+    out_json = os.path.join(args.out_dir, f"4pillar_v4_{args.model}.json")
+    out_txt = os.path.join(args.out_dir, f"4pillar_v4_{args.model}.txt")
+    with open(out_json, "w") as f:
+        json.dump(result, f, indent=2)
+
+    lines = [f"=== {args.model} | Teacher-Forced Network-Streamed 4-Pillar Roofline (3.5 GiB UMA, 600 MB/s SSD, 15 GB/s RAM, Compute=Inf) ==="]
+    lines.append(f"llama.cpp={tag} | prefill_toks={len(pre_tr)} | story_decode_toks={len(dec_tr)} | tf_elapsed={r_tf['elapsed_s']}s")
+    lines.append(f"MTP spots ({args.mtp_tokens} tok each): {[(s['pct_story'], s['char_offset']) for s in spot_meta]}")
+    lines.append("Live MTP K-sweep (aggregated across random story spots): " + ", ".join(
+        f"{k}: {v['accepted']}/{v['drafted']} ({100*v['rate']:.1f}%)" if v["rate"] is not None else f"{k}: N/A"
+        for k, v in mtp_live.items()
+    ))
+    if analysis:
+        lines.append(f"Union saturation (MB/pass, 0% cache): {analysis['union_curve']}")
+        lines.append("Pillar 2 (Single-Token Cache):")
+        for pol, v in analysis["pillar2"].items():
+            lines.append(f"  {pol:26s}: hit={100*v['hit_rate']:5.2f}%, SSD={v['miss_mb_per_tok']:6.2f} MB/tok")
+        lines.append("Pillar 3C: Dynamic Cumulative Confidence-Gated Linear MTP (tau_cum + RouterFilter + Oracle Zero-Rej):")
+        for row in analysis["pillar3_dynamic_tau_cum"]:
+            lines.append(
+                f"  {row['regime']:48s} D={row['avg_drafted_D']:4.2f} E={row['E_acc_total']:4.2f} "
+                f"rej/dAcc={row['rej_to_draft_acc_ratio']:5.3f} "
+                f"SSD(acc={row['ssd_mb_tok_acc']:5.1f},rej={row['ssd_mb_tok_rej']:4.1f},tot={row['ssd_mb_tok_tot']:5.1f}) "
+                f"tpsFree(100%={row['tps_free_draft_100ov']:5.2f},80%={row['tps_free_draft_80ov']:5.2f}) "
+                f"tpsSeqLM(100%={row['tps_seq_lmhead_100ov']:5.2f},80%={row['tps_seq_lmhead_80ov']:5.2f})"
+            )
+        lines.append("Top Pillar 3A/3B+4 Configs (Fixed Linear K=1..32 + Sequoia Branched Trees W=8..256):")
+        top = sorted(analysis["pillar3_4_configs"], key=lambda x: -x["tps_100pct_ov"])[:12]
+        for row in top:
+            lines.append(
+                f"  {row['mode']:12s} K={row['max_K']:2d} W={row['W_nodes']:3d} | {row['policy']:34s} "
+                f"E={row['E_acc']:5.2f} hit={row['hit_rate_pct']:5.1f}% "
+                f"SSD(acc={row['ssd_mb_tok_accepted']:5.1f},rej={row['ssd_mb_tok_rejected']:5.1f},mtp={row['ssd_mb_tok_mtp_head']:4.1f},tot={row['ssd_mb_tok_total']:5.1f}) "
+                f"tps(0%={row['tps_0pct_ov']:5.2f}, 80%={row['tps_80pct_ov']:5.2f}, 100%={row['tps_100pct_ov']:5.2f}) [{row['bottleneck']}]"
+            )
+    txt = "\n".join(lines)
+    with open(out_txt, "w") as f:
+        f.write(txt)
+    print(txt, flush=True)
+    log("DONE!")
+
+if __name__ == "__main__":
+    main()

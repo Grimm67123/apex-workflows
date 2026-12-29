@@ -276,8 +276,11 @@ int main(int argc, char **argv) {
         g_nfiles++;
     }
 
-    char *fuse_argv[] = {argv[0], (char *)mnt, "-o", "ro,kernel_cache,max_read=131072"};
-    int rc = fuse_main(4, fuse_argv, &g_ops, NULL);
+    char *fuse_argv[] = {argv[0], (char *)mnt, "-f", "-o", "ro"};
+    fprintf(stderr, "[http_gguf_fuse] Entering fuse_main on %s (foreground, ro)...\n", mnt);
+    fflush(stderr);
+    int rc = fuse_main(5, fuse_argv, &g_ops, NULL);
+    fprintf(stderr, "[http_gguf_fuse] fuse_main exited with rc=%d\n", rc);
     curl_global_cleanup();
     return rc;
 }

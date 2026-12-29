@@ -1,0 +1,97 @@
+name: MoE 4-Pillar Roofline (Network-Streamed CI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      gen_tokens:
+        description: "Normal decode tokens to trace per model"
+        required: false
+        default: "2048"
+      mtp_tokens:
+        description: "Decode tokens per live MTP K-sweep"
+        required: false
+        default: "128"
+
+jobs:
+  roofline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [qwen4_35b_iq2s, nemochonk_95b_iq2xxs]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install FUSE3, libcurl, and numpy
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fuse3 libfuse3-dev libcurl4-openssl-dev gcc python3-numpy
+          gcc -O2 scripts/http_gguf_fuse.c -o /tmp/http_gguf_fuse $(pkg-config fuse3 --cflags --libs) -lcurl -lpthread
+
+      - name: Mount remote GGUF model via HTTP Range-Request FUSE
+        run: |
+          sudo mkdir -p /mnt/gguf
+          sudo chown "$(id -u):$(id -g)" /mnt/gguf
+          if [ "${{ matrix.model }}" = "qwen4_35b_iq2s" ]; then
+            /tmp/http_gguf_fuse /mnt/gguf \
+              "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf=https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf" \
+              "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf=https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"
+          else
+            /tmp/http_gguf_fuse /mnt/gguf \
+              "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf=https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/main/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf" \
+              "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf=https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/main/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"
+          fi
+          sleep 2
+          ls -lh /mnt/gguf
+
+      - name: Run 4-Pillar Network-Streamed Roofline Benchmark
+        run: |
+          python3 scripts/moe_4pillar_bench.py \
+            --model "${{ matrix.model }}" \
+            --mnt /mnt/gguf \
+            --gen-tokens "${{ github.event.inputs.gen_tokens || '2048' }}" \
+            --mtp-tokens "${{ github.event.inputs.mtp_tokens || '128' }}" \
+            --out-dir out
+
+      - name: Unmount FUSE
+        if: always()
+        run: fusermount3 -u /mnt/gguf || true
+
+      - name: Publish Step Summary
+        if: always()
+        run: |
+          if [ -f "out/4pillar_v3_${{ matrix.model }}.txt" ]; then
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            cat "out/4pillar_v3_${{ matrix.model }}.txt" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Roofline Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: 4pillar-v3-${{ matrix.model }}
+          path: out/
+          if-no-files-found: warn
+
+  summary:
+    needs: roofline
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Combined 4-Pillar Summary
+        run: |
+          echo "## 4-Pillar MoE Roofline Summary (3.5 GiB UMA, 600 MB/s SSD, 15 GB/s RAM, Compute=Inf)" >> "$GITHUB_STEP_SUMMARY"
+          for f in artifacts/*/4pillar_v3_*.txt; do
+            [ -f "$f" ] || continue
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            cat "$f" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          done

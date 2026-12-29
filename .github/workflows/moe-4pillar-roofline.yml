@@ -30,24 +30,38 @@ jobs:
           sudo apt-get install -y -qq fuse3 libfuse3-dev libcurl4-openssl-dev gcc python3-numpy
           gcc -O2 scripts/http_gguf_fuse.c -o /tmp/http_gguf_fuse $(pkg-config fuse3 --cflags --libs) -lcurl -lpthread
 
-      - name: Mount remote GGUF model via HTTP Range-Request FUSE
+      - name: Mount FUSE3 & Run Teacher-Forced 4-Pillar Roofline Benchmark
         run: |
+          set -euo pipefail
           sudo mkdir -p /mnt/gguf
           sudo chown "$(id -u):$(id -g)" /mnt/gguf
+          cleanup() {
+            fusermount3 -u /mnt/gguf 2>/dev/null || true
+            if [ -n "${FUSE_PID:-}" ]; then kill "$FUSE_PID" 2>/dev/null || true; fi
+          }
+          trap cleanup EXIT
+
+          # Run http_gguf_fuse in foreground (-f) inside this SAME step so Actions does not reap it
           if [ "${{ matrix.model }}" = "qwen4_35b_iq2s" ]; then
             /tmp/http_gguf_fuse /mnt/gguf \
               "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf=https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf" \
-              "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf=https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"
+              "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf=https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf" &
+            MAIN_FILE="/mnt/gguf/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
           else
             /tmp/http_gguf_fuse /mnt/gguf \
               "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf=https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/main/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf" \
-              "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf=https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/main/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"
+              "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf=https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/main/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf" &
+            MAIN_FILE="/mnt/gguf/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf"
           fi
-          sleep 2
-          ls -lh /mnt/gguf
+          FUSE_PID=$!
 
-      - name: Run Teacher-Forced 4-Pillar Roofline Benchmark
-        run: |
+          for i in $(seq 1 30); do
+            if [ -f "$MAIN_FILE" ]; then break; fi
+            sleep 1
+          done
+          ls -lh /mnt/gguf
+          test -f "$MAIN_FILE"
+
           python3 scripts/run_teacher_forced.py \
             --model "${{ matrix.model }}" \
             --mnt /mnt/gguf \
@@ -56,10 +70,6 @@ jobs:
             --mtp-tokens "${{ github.event.inputs.mtp_tokens || '24' }}" \
             --mtp-spots "${{ github.event.inputs.mtp_spots || '3' }}" \
             --out-dir out
-
-      - name: Unmount FUSE
-        if: always()
-        run: fusermount3 -u /mnt/gguf || true
 
       - name: Publish Step Summary
         if: always()

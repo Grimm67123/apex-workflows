@@ -2,6 +2,7 @@
 """
 Teacher-Forced Network-Streamed 4-Pillar MoE Roofline Runner (GitHub Actions CI).
 - Uses the exact verbatim survival-horror prompt + 1,874-word story (scripts/story_prompt.txt, scripts/story_response.txt).
+- Downloads llama.cpp CPU release b13801 directly (avoids GitHub API 403 rate limits on shared CI runners).
 - Runs ONE fast batched teacher-forced pass (-b 256 -ub 256 -n 1) under LD_PRELOAD to capture 100% real per-token,
   per-layer routed expert IDs across the entire ~2,300-token story.
 - Runs REAL live MTP sweeps (16-32 tok each, default 24 tok) at 3 random story locations for K = 1, 2, 4, 8, 16, 32.
@@ -14,17 +15,119 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from moe_4pillar_bench import (
-    T0, log, run_cmd, setup_llama_cpu, parse_gguf_local,
+    T0, log, run_cmd, parse_gguf_local,
     compute_pillar1, evaluate_4pillars_maxed, parse_mtp_log
 )
 
-def patch_tracer_for_batch():
-    with open("/tmp/moe_trace.c") as f:
-        code = f.read()
-    code = code.replace("if (match && ne <= 65536) {", "if (match && ne <= 524288) {")
+LLAMA_TAG = "b13801"
+LLAMA_URL = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}/llama-{LLAMA_TAG}-bin-ubuntu-x64.tar.gz"
+
+def setup_llama_cpu_direct():
+    log(f"Downloading llama.cpp CPU {LLAMA_TAG} directly: {LLAMA_URL}")
+    lroot = "/tmp/llama_bin"
+    os.makedirs(lroot, exist_ok=True)
+    assert run_cmd(["curl", "-fsSL", "-o", "/tmp/ll.tar.gz", LLAMA_URL], timeout=180)["rc"] == 0
+    run_cmd(["tar", "-xzf", "/tmp/ll.tar.gz", "-C", lroot], timeout=120)
+    os.remove("/tmp/ll.tar.gz")
+
+    ldir = None
+    for root, _, files in os.walk(lroot):
+        if "llama-completion" in files:
+            ldir = root
+            break
+    assert ldir, "llama-completion not found"
+    log(f"llama.cpp {LLAMA_TAG} ready at {ldir}")
+
+    tracer_c = r'''
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef void* ggml_cgraph_t;
+typedef void* ggml_tensor_t;
+typedef void* ggml_backend_sched_t;
+
+static int (*p_graph_n_nodes)(ggml_cgraph_t) = NULL;
+static ggml_tensor_t (*p_graph_node)(ggml_cgraph_t, int) = NULL;
+static const char* (*p_get_name)(ggml_tensor_t) = NULL;
+static size_t (*p_nbytes)(ggml_tensor_t) = NULL;
+static int64_t (*p_nelements)(ggml_tensor_t) = NULL;
+static void (*p_tensor_get)(ggml_tensor_t, void*, size_t, size_t) = NULL;
+
+static int (*orig_compute)(ggml_backend_sched_t, ggml_cgraph_t) = NULL;
+static int (*orig_compute_async)(ggml_backend_sched_t, ggml_cgraph_t) = NULL;
+
+static FILE *g_out = NULL;
+static int g_step = 0;
+
+static void init_syms() {
+    if (orig_compute || orig_compute_async) return;
+    orig_compute       = dlsym(RTLD_NEXT, "ggml_backend_sched_graph_compute");
+    orig_compute_async = dlsym(RTLD_NEXT, "ggml_backend_sched_graph_compute_async");
+    p_graph_n_nodes    = dlsym(RTLD_DEFAULT, "ggml_graph_n_nodes");
+    p_graph_node       = dlsym(RTLD_DEFAULT, "ggml_graph_node");
+    p_get_name         = dlsym(RTLD_DEFAULT, "ggml_get_name");
+    p_nbytes           = dlsym(RTLD_DEFAULT, "ggml_nbytes");
+    p_nelements        = dlsym(RTLD_DEFAULT, "ggml_nelements");
+    p_tensor_get       = dlsym(RTLD_DEFAULT, "ggml_backend_tensor_get");
+    const char *path = getenv("MOE_TRACE_CSV");
+    if (path && path[0]) {
+        g_out = fopen(path, "w");
+        if (g_out) fprintf(g_out, "step,tensor,n_elem,ids\n");
+    }
+}
+
+static void dump_graph_experts(ggml_cgraph_t graph) {
+    if (!g_out || !p_graph_n_nodes || !p_graph_node || !p_get_name || !p_tensor_get) return;
+    int n = p_graph_n_nodes(graph);
+    for (int i = 0; i < n; i++) {
+        ggml_tensor_t t = p_graph_node(graph, i);
+        const char *nm = p_get_name(t);
+        if (!nm || !nm[0]) continue;
+        size_t nb = p_nbytes(t);
+        int64_t ne = p_nelements(t);
+        if (ne <= 0 || nb != (size_t)ne * 4) continue;
+        int match = (strstr(nm, "topk") != NULL || strstr(nm, "moe_ids") != NULL ||
+                     strstr(nm, "selected_experts") != NULL || strstr(nm, "ffn_moe_argsort") != NULL);
+        if (match && ne <= 524288) {
+            int32_t *buf = (int32_t*)malloc(nb);
+            if (buf) {
+                p_tensor_get(t, buf, 0, nb);
+                fprintf(g_out, "%d,%s,%lld,", g_step, nm, (long long)ne);
+                for (int64_t j = 0; j < ne; j++) fprintf(g_out, "%s%d", j ? " " : "", buf[j]);
+                fprintf(g_out, "\n");
+                free(buf);
+            }
+        }
+    }
+    fflush(g_out);
+    g_step++;
+}
+
+int ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, ggml_cgraph_t graph) {
+    init_syms();
+    int rc = orig_compute(sched, graph);
+    dump_graph_experts(graph);
+    return rc;
+}
+
+int ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, ggml_cgraph_t graph) {
+    init_syms();
+    int rc = orig_compute_async(sched, graph);
+    dump_graph_experts(graph);
+    return rc;
+}
+'''
     with open("/tmp/moe_trace.c", "w") as f:
-        f.write(code)
+        f.write(tracer_c)
     assert run_cmd(["gcc", "-O2", "-shared", "-fPIC", "/tmp/moe_trace.c", "-o", "/tmp/libmoe_trace.so", "-ldl"], timeout=30)["rc"] == 0
+    env_ll = os.environ.copy()
+    env_ll["LD_LIBRARY_PATH"] = ldir + ":" + env_ll.get("LD_LIBRARY_PATH", "")
+    env_ll["LLAMA_BACKEND_DIR"] = ldir
+    return LLAMA_TAG, ldir, env_ll
 
 def parse_trace_csv_teacher_forced(csv_path, n_active, valid_layers, n_prefill_tok):
     by_step = defaultdict(dict)
@@ -117,8 +220,7 @@ def main():
         response_text = f.read().strip()
     log(f"Loaded verbatim story: prompt={len(prompt_text)} chars, response={len(response_text)} chars ({len(response_text.split())} words)")
 
-    tag, ldir, env_ll = setup_llama_cpu()
-    patch_tracer_for_batch()
+    tag, ldir, env_ll = setup_llama_cpu_direct()
     n_threads = str(os.cpu_count() or 4)
 
     if args.model == "qwen4_35b_iq2s":

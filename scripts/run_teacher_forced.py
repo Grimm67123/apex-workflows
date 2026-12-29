@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """
-Teacher-Forced Network-Streamed 4-Pillar MoE Roofline Runner (GitHub Actions CI — V5).
-Fixes from Run #5:
+Teacher-Forced Network-Streamed 4-Pillar MoE Roofline Runner (GitHub Actions CI — V6).
+Fixes:
   1. csv.field_size_limit(sys.maxsize) -> fixes _csv.Error on Qwen4's 57+ MB batched trace CSV.
-  2. --no-mmap and -no-cnv -> prevents SIGBUS (rc=-7) on FUSE3 and disables interactive conversation mode.
-  3. -b 128 -ub 128 -> lighter batches so NemoChonk flushes routed expert IDs rapidly.
-  4. Broadens router tensor matching slightly (topk|moe_ids|selected_experts|ffn_moe_argsort|gate_ids)
-     and copies compressed trace CSV into out/ so we never lose a trace.
+  2. Removed invalid --no-mmap flag rejected by llama.cpp b13801; auto-detects -no-cnv from --help.
+  3. -b 128 -ub 128 -> lighter batches so both models flush routed expert IDs rapidly.
+  4. Saves gzipped trace CSV backup into out/ so we never lose a trace.
 """
 import argparse, csv, gzip, io, json, os, random, re, shutil, struct, sys, time
 from collections import defaultdict
@@ -296,16 +295,24 @@ def main():
     tag, ldir, env_ll = setup_llama_cpu_direct()
     n_threads = str(os.cpu_count() or 4)
 
+    # Probe supported non-interactive flags cleanly
+    help_txt = run_cmd([f"{ldir}/llama-completion", "--help"], env=env_ll, timeout=30)
+    help_all = (help_txt["stdout"] or "") + "\n" + (help_txt["stderr"] or "")
+    extra_non_int = []
+    if "-no-cnv" in help_all or "--no-conversation" in help_all:
+        extra_non_int.append("-no-cnv")
+    log(f"Detected non-interactive flags: {extra_non_int}")
+
     if args.model == "qwen4_35b_iq2s":
         main_gguf = os.path.join(args.mnt, "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf")
         draft_gguf = None
         n_active, kv_b_tok, ssm_b, mtp_extra_pinned, default_alpha = 8, 11 * (576 + 136), 64 * 1024 * 1024, 0, 0.76
-        run_flags = ["-ctk", "q4_0", "-ctv", "q4_0", "--lazy-mode", "on", "--no-warmup", "--no-mmap", "-no-cnv"]
+        run_flags = ["-ctk", "q4_0", "-ctv", "q4_0", "--lazy-mode", "on", "--no-warmup"] + extra_non_int
     else:
         main_gguf = os.path.join(args.mnt, "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf")
         draft_gguf = os.path.join(args.mnt, "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf")
         n_active, kv_b_tok, ssm_b, mtp_extra_pinned, default_alpha = 10, 9 * (544 + 544), 28 * 1024 * 1024, int(84.64 * 1024 * 1024), 0.52
-        run_flags = ["-ctk", "q8_0", "-ctv", "q8_0", "--no-warmup", "--no-mmap", "-no-cnv"]
+        run_flags = ["-ctk", "q8_0", "-ctv", "q8_0", "--no-warmup"] + extra_non_int
 
     log(f"Streaming GGUF header from FUSE mount: {main_gguf}")
     meta, tensors = parse_gguf_stream(main_gguf)
@@ -334,7 +341,7 @@ def main():
         "-n", "1", "-b", "128", "-ub", "128", "-c", "4096", "-ngl", "0", "-t", n_threads,
         "--no-display-prompt",
     ] + run_flags
-    log(f"[{args.model}] Running TEACHER-FORCED batched pass (--no-mmap -no-cnv -b 128 -ub 128)...")
+    log(f"[{args.model}] Running TEACHER-FORCED batched pass (-b 128 -ub 128)...")
     r_tf = run_cmd(cmd_tf, env=env_tr, timeout=4200)
     tr_sz = os.path.getsize(trace_csv) if os.path.exists(trace_csv) else 0
     log(f"[{args.model}] Teacher-forced rc={r_tf['rc']} in {r_tf['elapsed_s']}s, trace_bytes={tr_sz}")
@@ -404,7 +411,7 @@ def main():
 
     analysis = evaluate_4pillars_maxed(p1, pre_tr, dec_tr, n_active, mtp_live, default_alpha) if len(dec_tr) >= 50 else None
     result = {
-        "version": "v5_ci_teacher_forced_no_mmap",
+        "version": "v6_ci_teacher_forced",
         "llama_cpp_tag": tag,
         "model": args.model,
         "teacher_forced_rc": r_tf["rc"],
@@ -424,7 +431,7 @@ def main():
     with open(out_json, "w") as f:
         json.dump(result, f, indent=2)
 
-    lines = [f"=== {args.model} | Teacher-Forced Network-Streamed 4-Pillar Roofline V5 (3.5 GiB UMA, 600 MB/s SSD, 15 GB/s RAM, Compute=Inf) ==="]
+    lines = [f"=== {args.model} | Teacher-Forced Network-Streamed 4-Pillar Roofline V6 (3.5 GiB UMA, 600 MB/s SSD, 15 GB/s RAM, Compute=Inf) ==="]
     lines.append(f"llama.cpp={tag} | tf_rc={r_tf['rc']} | trace_bytes={tr_sz} | prefill_toks={len(pre_tr)} | story_decode_toks={len(dec_tr)} | tf_elapsed={r_tf['elapsed_s']}s")
     lines.append(f"MTP spots ({args.mtp_tokens} tok each): {[(s['pct_story'], s['char_offset']) for s in spot_meta]}")
     lines.append("Live MTP K-sweep (aggregated across random story spots): " + ", ".join(

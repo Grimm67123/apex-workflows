@@ -3,24 +3,91 @@
 Teacher-Forced Network-Streamed 4-Pillar MoE Roofline Runner (GitHub Actions CI).
 - Uses the exact verbatim survival-horror prompt + 1,874-word story (scripts/story_prompt.txt, scripts/story_response.txt).
 - Downloads llama.cpp CPU release b13801 directly (avoids GitHub API 403 rate limits on shared CI runners).
+- Streams GGUF header directly via seek-based parser (handles arbitrary header sizes cleanly).
 - Runs ONE fast batched teacher-forced pass (-b 256 -ub 256 -n 1) under LD_PRELOAD to capture 100% real per-token,
   per-layer routed expert IDs across the entire ~2,300-token story.
 - Runs REAL live MTP sweeps (16-32 tok each, default 24 tok) at 3 random story locations for K = 1, 2, 4, 8, 16, 32.
 - Evaluates ALL 4 Pillars (Perfected Theoretical Max + Real-World) strictly for the target UMA hardware:
     Max RAM = 3.5 GiB | SSD = 600 MB/s | RAM BW = 15 GB/s | Compute = Infinity
 """
-import argparse, csv, json, os, random, re, sys, time
+import argparse, csv, io, json, os, random, re, struct, sys, time
 from collections import defaultdict
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from moe_4pillar_bench import (
-    T0, log, run_cmd, parse_gguf_local,
+    T0, log, run_cmd, GGML_TYPES,
     compute_pillar1, evaluate_4pillars_maxed, parse_mtp_log
 )
 
 LLAMA_TAG = "b13801"
 LLAMA_URL = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}/llama-{LLAMA_TAG}-bin-ubuntu-x64.tar.gz"
+
+def parse_gguf_stream(path):
+    """Streaming/seek-based GGUF header parser (handles arbitrarily large headers cleanly)."""
+    with open(path, "rb") as raw:
+        f = io.BufferedReader(raw, buffer_size=1024 * 1024)
+        def rd(n):
+            b = f.read(n)
+            if len(b) != n:
+                raise EOFError(f"Short GGUF read: wanted {n}, got {len(b)}")
+            return b
+        def u32(): return struct.unpack("<I", rd(4))[0]
+        def u64(): return struct.unpack("<Q", rd(8))[0]
+        def rstr():
+            n = u64()
+            return rd(n).decode("utf-8", "replace")
+        def skip_val(vt):
+            if vt in (0, 1, 7): f.seek(1, 1)
+            elif vt in (2, 3): f.seek(2, 1)
+            elif vt in (4, 5, 6): f.seek(4, 1)
+            elif vt in (10, 11, 12): f.seek(8, 1)
+            elif vt == 8: f.seek(u64(), 1)
+            elif vt == 9:
+                at, al = u32(), u64()
+                fsz = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+                if at in fsz:
+                    f.seek(al * fsz[at], 1)
+                else:
+                    for _ in range(al):
+                        skip_val(at)
+            else:
+                raise ValueError(f"Unknown GGUF value type: {vt}")
+
+        magic = rd(4)
+        assert magic == b"GGUF", f"Bad magic: {magic!r}"
+        ver, nt, nkv = u32(), u64(), u64()
+        meta = {}
+        for _ in range(nkv):
+            k = rstr()
+            vt = u32()
+            if vt == 4 or vt == 5:
+                meta[k] = u32()
+            elif vt == 8:
+                n = u64()
+                if n <= 256:
+                    meta[k] = rd(n).decode("utf-8", "replace")
+                else:
+                    f.seek(n, 1)
+            else:
+                skip_val(vt)
+        tensors = []
+        for _ in range(nt):
+            name = rstr()
+            nd = u32()
+            dims = [u64() for _ in range(nd)]
+            tt = u32()
+            _off = u64()
+            ne = 1
+            for d in dims:
+                ne *= d
+            if tt in GGML_TYPES:
+                tn, bs, ts = GGML_TYPES[tt]
+                eb = (ne // bs) * ts
+            else:
+                tn, eb = f"T{tt}", 0
+            tensors.append({"name": name, "dims": dims, "type": tn, "bytes": eb})
+        return meta, tensors
 
 def setup_llama_cpu_direct():
     log(f"Downloading llama.cpp CPU {LLAMA_TAG} directly: {LLAMA_URL}")
@@ -234,8 +301,8 @@ def main():
         n_active, kv_b_tok, ssm_b, mtp_extra_pinned, default_alpha = 10, 9 * (544 + 544), 28 * 1024 * 1024, int(84.64 * 1024 * 1024), 0.52
         run_flags = ["-ctk", "q8_0", "-ctv", "q8_0", "--no-warmup"]
 
-    log(f"Parsing GGUF header from FUSE mount: {main_gguf}")
-    meta, tensors = parse_gguf_local(main_gguf, header_mb=36)
+    log(f"Streaming GGUF header from FUSE mount: {main_gguf}")
+    meta, tensors = parse_gguf_stream(main_gguf)
     p1 = compute_pillar1(args.model, tensors, kv_b_tok, ssm_b, ctx_len=2560, mtp_extra_pinned=mtp_extra_pinned)
     if args.model == "nemochonk_95b_iq2xxs":
         p1["mtp_exp_bytes_each"] = 3264 * 1024

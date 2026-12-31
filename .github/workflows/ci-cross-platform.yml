@@ -94,7 +94,7 @@ jobs:
           echo "[BUILD] Building (${{ matrix.build_type }})..."
           if ! cmake --build build --config "${{ matrix.build_type }}" -j >/tmp/cmake_build.log 2>&1; then
             echo "[BUILD] Compilation FAILED (error summary only; source snippets suppressed)"
-            grep -E "fatal error|error [A-Z]+[0-9]+:|error:|undefined reference|cannot open include|FAILED:" /tmp/cmake_build.log | head -n 80 || true
+            grep -E "fatal error|error [A-Z]+[0-9]+:|error:|ERROR:|Error:|undefined reference|cannot open include|FAILED:|\[FAIL\]|spirv-val|glslang|Validation" /tmp/cmake_build.log | head -n 100 || true
             rm -f /tmp/cmake_build.log
             exit 1
           fi
@@ -114,7 +114,7 @@ jobs:
           ctest --test-dir build --output-on-failure > /tmp/ctest_raw.log 2>&1
           RC=$?
           set -e
-          grep -E "Start[[:space:]]+[0-9]+:|Test[[:space:]]+#[0-9]+:|tests passed|Total Test time|The following tests FAILED|\[Test [0-9]+\]|SegFault|ERROR:|WARN:|runtime error:|AddressSanitizer|UndefinedBehaviorSanitizer|Assertion .* failed" /tmp/ctest_raw.log | tail -n 120 || true
+          grep -E "Start[[:space:]]+[0-9]+:|Test[[:space:]]+#[0-9]+:|tests passed|Total Test time|The following tests FAILED|\[Test [0-9]+\]|\[FAIL\]|\[ERROR\]|SegFault|ERROR:|WARN:|runtime error:|AddressSanitizer|UndefinedBehaviorSanitizer|Assertion .* failed" /tmp/ctest_raw.log | tail -n 160 || true
           rm -f /tmp/ctest_raw.log
           if [ "$RC" -ne 0 ]; then
             echo "[CTEST] FAILED (exit=$RC; detailed frames suppressed in public CI)"
@@ -145,7 +145,6 @@ jobs:
             else
               local rc=$?
               echo "[PROBE:$label] FAIL (exit=$rc; raw output suppressed in public CI)"
-              grep -iE "ERROR|FAIL|not found|unsupported|invalid" /tmp/probe.log | head -n 20 || true
               rm -f /tmp/probe.log
               exit "$rc"
             fi

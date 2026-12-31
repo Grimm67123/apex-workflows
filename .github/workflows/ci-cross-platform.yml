@@ -68,6 +68,15 @@ jobs:
         with:
           arch: x64
 
+      - name: Ensure macOS Metal Toolchain is mounted
+        if: runner.os == 'macOS'
+        run: |
+          if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+            echo "[METAL] Downloading/mounting MetalToolchain component..."
+            xcodebuild -downloadComponent MetalToolchain || true
+          fi
+          xcrun -sdk macosx metal --version || true
+
       - name: Configure & Build (sanitized public logs)
         shell: bash
         run: |

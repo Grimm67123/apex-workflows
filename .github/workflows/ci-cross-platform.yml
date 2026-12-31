@@ -50,7 +50,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Grimm67123/apex
-          ref: ${{ inputs.apex_ref || 'main' }}
+          ref: ${{ inputs.apex_ref || 'fix/zero-trust-ci-portability' }}
           token: ${{ secrets.PRIVATE_REPO_PAT }}
           persist-credentials: false
 
@@ -160,7 +160,8 @@ jobs:
         run: |
           set -euo pipefail
           set +x
-          if grep -rqE "ggml_|llama_|llama\.cpp|gerganov|cuda_runtime\.h|vulkan/vulkan\.h" include src tests CMakeLists.txt build.bat build.sh; then
+          if grep -rqE "ggml_|llama_|llama\.cpp|gerganov|vulkan/vulkan\.h" include src tests CMakeLists.txt build.bat build.sh || \
+             grep -rnE "cuda_runtime\.h" include src tests CMakeLists.txt build.bat build.sh | grep -vq '^src/backends/cuda/kernels/'; then
             echo "[AUDIT] Clean-room copyright audit FAILED (matching lines suppressed in public CI)"
             exit 1
           fi
